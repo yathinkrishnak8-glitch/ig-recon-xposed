@@ -18,6 +18,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
@@ -292,6 +293,14 @@ class BrowserOverlayController(
         rootContainer.addView(exitFullscreenPill, exitParams)
 
         contentRoot.addView(rootContainer)
+        rootContainer.alpha = 0f
+        rootContainer.translationX = -dpf(40f)
+        rootContainer.animate()
+            .alpha(1f)
+            .translationX(0f)
+            .setDuration(200L)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
     }
 
     private fun getTopSafePadding(): Int {
@@ -583,7 +592,7 @@ class BrowserOverlayController(
     private fun closeBrowserToDm() {
         activity.finish()
         @Suppress("DEPRECATION")
-        activity.overridePendingTransition(android.R.anim.fade_in, android.R.anim.slide_out_right)
+        activity.overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
     }
 
     private fun setFullscreen(enable: Boolean) {

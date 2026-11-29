@@ -39,7 +39,7 @@ class MainHook : IXposedHookLoadPackage {
 
         private const val EDGE_ZONE_RATIO = 0.14f
         private const val TRIGGER_DRAG_RATIO = 0.22f
-        private const val TRIGGER_FLING_VELOCITY = -900f
+        private const val TRIGGER_FLING_VELOCITY = 900f
     }
 
     private class EdgeSlideState(val activity: Activity) {
@@ -136,7 +136,7 @@ class MainHook : IXposedHookLoadPackage {
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                if (event.rawX >= screenWidth * (1f - EDGE_ZONE_RATIO)) {
+                if (event.rawX <= screenWidth * EDGE_ZONE_RATIO) {
                     state.tracking = true
                     state.dragging = false
                     state.downX = event.rawX
@@ -163,7 +163,7 @@ class MainHook : IXposedHookLoadPackage {
                         state.velocityTracker = null
                         return false
                     }
-                    if (dx < -state.touchSlop && abs(dx) > abs(dy)) {
+                    if (dx > state.touchSlop && abs(dx) > abs(dy)) {
                         state.dragging = true
                         (state.activity.window?.decorView as? FrameLayout)
                             ?.requestDisallowInterceptTouchEvent(true)
@@ -171,7 +171,7 @@ class MainHook : IXposedHookLoadPackage {
                 }
 
                 if (state.dragging) {
-                    val progress = ((-dx) / (screenWidth * TRIGGER_DRAG_RATIO)).coerceIn(0f, 1.35f)
+                    val progress = (dx / (screenWidth * TRIGGER_DRAG_RATIO)).coerceIn(0f, 1.35f)
                     updateEdgeIndicator(state, progress)
                     return true
                 }
@@ -195,7 +195,7 @@ class MainHook : IXposedHookLoadPackage {
 
                 if (wasDragging && event.actionMasked == MotionEvent.ACTION_UP) {
                     val dx = event.rawX - state.downX
-                    if (-dx >= screenWidth * TRIGGER_DRAG_RATIO || velocityX < TRIGGER_FLING_VELOCITY) {
+                    if (dx >= screenWidth * TRIGGER_DRAG_RATIO || velocityX > TRIGGER_FLING_VELOCITY) {
                         launchCurvyBrowser(state.activity)
                     }
                     return true
@@ -219,9 +219,9 @@ class MainHook : IXposedHookLoadPackage {
                 val halfH = (100f * density).toInt() // 200dp total height (Android's per-edge limit)
                 val cy = view.height / 2
                 val rect = Rect(
-                    (view.width - bandW).coerceAtLeast(0),
+                    0,
                     (cy - halfH).coerceAtLeast(0),
-                    view.width,
+                    bandW.coerceAtMost(view.width),
                     (cy + halfH).coerceAtMost(view.height)
                 )
                 view.systemGestureExclusionRects = listOf(rect)
@@ -241,9 +241,9 @@ class MainHook : IXposedHookLoadPackage {
                 val lp = FrameLayout.LayoutParams(
                     (4f * density).toInt(),
                     (44f * density).toInt(),
-                    Gravity.END or Gravity.CENTER_VERTICAL
+                    Gravity.START or Gravity.CENTER_VERTICAL
                 ).apply {
-                    rightMargin = (2f * density).toInt()
+                    leftMargin = (2f * density).toInt()
                 }
                 decor.addView(handle, lp)
                 state.handleView = handle
@@ -265,8 +265,8 @@ class MainHook : IXposedHookLoadPackage {
                 cornerRadius = 8f * density
                 setColor(Color.parseColor("#B3FFFFFF"))
             }
-            val lp = FrameLayout.LayoutParams(pillW, pillH, Gravity.END or Gravity.CENTER_VERTICAL).apply {
-                rightMargin = (6f * density).toInt()
+            val lp = FrameLayout.LayoutParams(pillW, pillH, Gravity.START or Gravity.CENTER_VERTICAL).apply {
+                leftMargin = (6f * density).toInt()
             }
             decor.addView(this, lp)
             state.indicatorView = this
@@ -274,7 +274,7 @@ class MainHook : IXposedHookLoadPackage {
 
         indicator.visibility = View.VISIBLE
         indicator.alpha = (0.25f + 0.75f * progress.coerceAtMost(1f))
-        indicator.translationX = -(progress * 26f * density)
+        indicator.translationX = (progress * 28f * density)
         indicator.scaleY = 0.85f + 0.25f * progress.coerceAtMost(1f)
     }
 
