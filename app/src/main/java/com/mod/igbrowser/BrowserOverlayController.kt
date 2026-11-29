@@ -1,0 +1,838 @@
+package com.mod.igbrowser
+
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.Context
+import android.content.pm.ActivityInfo
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.text.InputType
+import android.text.TextUtils
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.GridLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.URLEncoder
+
+data class BookmarkItem(val title: String, val url: String)
+
+private data class BrowserTab(
+    val id: Int,
+    var title: String = "New Tab",
+    var url: String = "",
+    var showingHome: Boolean = true,
+    var desktopMode: Boolean = false,
+    val webView: WebView
+)
+
+@SuppressLint("SetJavaScriptEnabled")
+class BrowserOverlayController(
+    private val activity: Activity,
+    private val contentRoot: FrameLayout
+) {
+    companion object {
+        private const val PREFS_NAME = "ig_curvy_browser_prefs"
+        private const val KEY_THEME_INDEX = "theme_index"
+        private const val KEY_BOOKMARKS = "bookmarks_json"
+        private const val KEY_ORIENTATION = "orientation_mode"
+        private const val DESKTOP_UA =
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    }
+
+    private val density = activity.resources.displayMetrics.density
+    private val prefs = activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private var themeIndex = prefs.getInt(KEY_THEME_INDEX, 0).coerceIn(0, BrowserThemes.ALL.lastIndex)
+    private val theme: BrowserTheme get() = BrowserThemes.ALL[themeIndex]
+
+    private var orientationMode = prefs.getInt(KEY_ORIENTATION, 0) // 0=auto, 1=landscape, 2=portrait
+    private var isFullscreen = false
+    private var nextTabId = 1
+
+    private val tabs = mutableListOf<BrowserTab>()
+    private var activeTabIndex = 0
+    private val bookmarks = mutableListOf<BookmarkItem>()
+
+    // Views
+    private lateinit var rootContainer: FrameLayout
+    private lateinit var mainColumn: LinearLayout
+    private lateinit var capsuleWrapper: FrameLayout
+    private lateinit var capsuleBar: LinearLayout
+    private lateinit var backIcon: ChevronLeftDrawable
+    private lateinit var homeIcon: HomeDrawable
+    private lateinit var expandIcon: ExpandDrawable
+    private lateinit var moreIcon: MoreDotsDrawable
+    private lateinit var urlInput: EditText
+    private lateinit var progressBar: ProgressBar
+    private lateinit var stageContainer: FrameLayout
+    private lateinit var homeScrollView: ScrollView
+    private lateinit var homeContent: LinearLayout
+    private lateinit var homeHeaderTitle: TextView
+    private lateinit var homeHeaderSub: TextView
+    private lateinit var bookmarksGrid: GridLayout
+    private lateinit var exitFullscreenPill: LinearLayout
+    private lateinit var exitFullscreenIcon: CollapseDrawable
+    private lateinit var exitFullscreenLabel: TextView
+
+    fun mount() {
+        loadBookmarks()
+        applyOrientationMode()
+        buildUi()
+        createNewTab(switchTo = true, openHome = true)
+        applyTheme()
+    }
+
+    fun handleBackPressed(): Boolean {
+        if (isFullscreen) {
+            setFullscreen(false)
+            return true
+        }
+        val tab = currentTab() ?: return false
+        if (!tab.showingHome && tab.webView.canGoBack()) {
+            tab.webView.goBack()
+            return true
+        }
+        closeBrowserToDm()
+        return true
+    }
+
+    fun destroy() {
+        tabs.forEach { tab ->
+            try {
+                tab.webView.stopLoading()
+                (tab.webView.parent as? ViewGroup)?.removeView(tab.webView)
+                tab.webView.destroy()
+            } catch (_: Throwable) {
+            }
+        }
+        tabs.clear()
+    }
+
+    private fun dp(v: Int): Int = (v * density).toInt()
+    private fun dpf(v: Float): Float = v * density
+
+    private fun currentTab(): BrowserTab? = tabs.getOrNull(activeTabIndex)
+
+    private fun buildUi() {
+        rootContainer = FrameLayout(activity).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            isClickable = true
+            isFocusable = true
+        }
+
+        mainColumn = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        // Top capsule address bar wrapper
+        capsuleWrapper = FrameLayout(activity).apply {
+            setPadding(dp(12), getTopSafePadding(), dp(12), dp(8))
+        }
+
+        capsuleBar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6), dp(4), dp(6), dp(4))
+            elevation = dpf(6f)
+        }
+
+        backIcon = ChevronLeftDrawable(density, theme.text)
+        homeIcon = HomeDrawable(density, theme.text)
+        expandIcon = ExpandDrawable(density, theme.text)
+        moreIcon = MoreDotsDrawable(density, theme.text)
+
+        val btnBack = makeIconButton(backIcon) {
+            val tab = currentTab()
+            if (tab != null && !tab.showingHome && tab.webView.canGoBack()) {
+                tab.webView.goBack()
+            } else {
+                closeBrowserToDm()
+            }
+        }
+
+        val btnHome = makeIconButton(homeIcon) {
+            switchToHome()
+        }
+
+        urlInput = EditText(activity).apply {
+            hint = "Search or enter URL"
+            setSingleLine(true)
+            background = null
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            imeOptions = EditorInfo.IME_ACTION_GO
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setSelectAllOnFocus(true)
+            setOnEditorActionListener { _, actionId, event ->
+                val isGo = actionId == EditorInfo.IME_ACTION_GO ||
+                    actionId == EditorInfo.IME_ACTION_DONE ||
+                    (event?.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
+                if (isGo) {
+                    navigateToInput(text.toString())
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+
+        val urlParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+
+        val btnExpand = makeIconButton(expandIcon) {
+            setFullscreen(true)
+        }
+
+        val btnMore = makeIconButton(moreIcon) {
+            showMenuDialog()
+        }
+
+        capsuleBar.addView(btnBack)
+        capsuleBar.addView(btnHome)
+        capsuleBar.addView(urlInput, urlParams)
+        capsuleBar.addView(btnExpand)
+        capsuleBar.addView(btnMore)
+
+        capsuleWrapper.addView(
+            capsuleBar,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(48)
+            )
+        )
+
+        progressBar = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(2))
+        }
+
+        stageContainer = FrameLayout(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+
+        buildHomeView()
+        stageContainer.addView(homeScrollView)
+
+        mainColumn.addView(capsuleWrapper)
+        mainColumn.addView(progressBar)
+        mainColumn.addView(stageContainer)
+        rootContainer.addView(mainColumn)
+
+        // Fullscreen Exit Pill (hidden by default)
+        exitFullscreenIcon = CollapseDrawable(density, Color.WHITE)
+        exitFullscreenLabel = TextView(activity).apply {
+            text = "Exit"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(4), 0, dp(2), 0)
+        }
+        val exitIconView = ImageView(activity).apply {
+            setImageDrawable(exitFullscreenIcon)
+            layoutParams = LinearLayout.LayoutParams(dp(16), dp(16))
+        }
+        exitFullscreenPill = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            elevation = dpf(10f)
+            background = GradientDrawable().apply {
+                cornerRadius = dpf(20f)
+                setColor(Color.parseColor("#B3161618"))
+                setStroke(dp(1), Color.parseColor("#4DFFFFFF"))
+            }
+            addView(exitIconView)
+            addView(exitFullscreenLabel)
+            setOnClickListener { setFullscreen(false) }
+        }
+        val exitParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            topMargin = dp(12)
+        }
+        rootContainer.addView(exitFullscreenPill, exitParams)
+
+        contentRoot.addView(rootContainer)
+    }
+
+    private fun getTopSafePadding(): Int {
+        val resId = activity.resources.getIdentifier("status_bar_height", "dimen", "android")
+        val statusBarH = if (resId > 0) activity.resources.getDimensionPixelSize(resId) else dp(28)
+        return statusBarH + dp(8)
+    }
+
+    private fun makeIconButton(drawable: android.graphics.drawable.Drawable, onClick: () -> Unit): ImageView {
+        return ImageView(activity).apply {
+            setImageDrawable(drawable)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38))
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun buildHomeView() {
+        homeScrollView = ScrollView(activity).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            isFillViewport = true
+        }
+
+        homeContent = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(24), dp(20), dp(32))
+        }
+
+        homeHeaderTitle = TextView(activity).apply {
+            text = "Bookmarks"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+
+        homeHeaderSub = TextView(activity).apply {
+            text = "Pinned destinations"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setPadding(0, dp(2), 0, dp(18))
+        }
+
+        bookmarksGrid = GridLayout(activity).apply {
+            columnCount = 4
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        homeContent.addView(homeHeaderTitle)
+        homeContent.addView(homeHeaderSub)
+        homeContent.addView(bookmarksGrid)
+        homeScrollView.addView(homeContent)
+    }
+
+    private fun renderBookmarksGrid() {
+        bookmarksGrid.removeAllViews()
+        val screenWidth = activity.resources.displayMetrics.widthPixels
+        val cellWidth = ((screenWidth - dp(40)) / 4).coerceAtLeast(dp(68))
+
+        bookmarks.forEachIndexed { index, item ->
+            val card = buildSquircleCard(
+                label = item.title,
+                monogram = item.title.firstOrNull()?.uppercaseChar()?.toString() ?: "?",
+                isAddCard = false,
+                cellWidth = cellWidth,
+                onClick = { loadUrlInActiveTab(item.url) },
+                onLongClick = { promptRemoveBookmark(index, item) }
+            )
+            bookmarksGrid.addView(card)
+        }
+
+        val addCard = buildSquircleCard(
+            label = "Add",
+            monogram = "",
+            isAddCard = true,
+            cellWidth = cellWidth,
+            onClick = { promptPinBookmark(prefillUrl = currentTab()?.url?.takeIf { it.isNotBlank() } ?: "https://") },
+            onLongClick = {}
+        )
+        bookmarksGrid.addView(addCard)
+    }
+
+    private fun buildSquircleCard(
+        label: String,
+        monogram: String,
+        isAddCard: Boolean,
+        cellWidth: Int,
+        onClick: () -> Unit,
+        onLongClick: () -> Unit
+    ): LinearLayout {
+        val card = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(4), dp(8), dp(4), dp(12))
+            layoutParams = GridLayout.LayoutParams().apply {
+                width = cellWidth
+                height = ViewGroup.LayoutParams.WRAP_CONTENT
+            }
+            setOnClickListener { onClick() }
+            setOnLongClickListener {
+                onLongClick()
+                true
+            }
+        }
+
+        val badgeSize = dp(52)
+        val badge = FrameLayout(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(badgeSize, badgeSize)
+            background = GradientDrawable().apply {
+                cornerRadius = dpf(22f)
+                setColor(theme.surface)
+                setStroke(dp(1), theme.border)
+            }
+        }
+
+        if (isAddCard) {
+            val plusView = ImageView(activity).apply {
+                setImageDrawable(PlusDrawable(density, theme.accent))
+                layoutParams = FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER)
+            }
+            badge.addView(plusView)
+        } else {
+            val innerSize = dp(38)
+            val innerBadge = TextView(activity).apply {
+                text = monogram
+                gravity = Gravity.CENTER
+                setTextColor(theme.accent)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                typeface = Typeface.DEFAULT_BOLD
+                layoutParams = FrameLayout.LayoutParams(innerSize, innerSize, Gravity.CENTER)
+                background = GradientDrawable().apply {
+                    cornerRadius = dpf(14f)
+                    setColor(Color.argb(36, Color.red(theme.accent), Color.green(theme.accent), Color.blue(theme.accent)))
+                }
+            }
+            badge.addView(innerBadge)
+        }
+
+        val title = TextView(activity).apply {
+            text = label
+            setTextColor(theme.text)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.CENTER
+            setPadding(dp(2), dp(6), dp(2), 0)
+        }
+
+        card.addView(badge)
+        card.addView(title)
+        return card
+    }
+
+    private fun createNewTab(switchTo: Boolean, openHome: Boolean): BrowserTab {
+        val wv = WebView(activity).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            visibility = View.GONE
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.databaseEnabled = true
+            settings.useWideViewPort = true
+            settings.loadWithOverviewMode = true
+            settings.setSupportZoom(true)
+            settings.builtInZoomControls = true
+            settings.displayZoomControls = false
+            settings.mediaPlaybackRequiresUserGesture = false
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            CookieManager.getInstance().setAcceptCookie(true)
+            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+        }
+
+        val tab = BrowserTab(
+            id = nextTabId++,
+            showingHome = openHome,
+            webView = wv
+        )
+
+        wv.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                val u = request.url?.toString() ?: return false
+                return !(u.startsWith("http://") || u.startsWith("https://") || u == "about:blank")
+            }
+
+            override fun onPageFinished(view: WebView, url: String?) {
+                if (!url.isNullOrBlank() && url != "about:blank") {
+                    tab.url = url
+                    tab.title = view.title?.takeIf { it.isNotBlank() } ?: url
+                    if (currentTab()?.id == tab.id && !tab.showingHome) {
+                        urlInput.setText(url)
+                    }
+                }
+                if (currentTab()?.id == tab.id) {
+                    progressBar.visibility = View.GONE
+                }
+            }
+        }
+
+        wv.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                if (currentTab()?.id != tab.id || tab.showingHome) return
+                if (newProgress in 1..99) {
+                    progressBar.visibility = View.VISIBLE
+                    progressBar.progress = newProgress
+                } else {
+                    progressBar.visibility = View.GONE
+                }
+            }
+
+            override fun onReceivedTitle(view: WebView?, title: String?) {
+                if (!title.isNullOrBlank()) {
+                    tab.title = title
+                }
+            }
+        }
+
+        tabs.add(tab)
+        stageContainer.addView(wv)
+        if (switchTo) {
+            switchToTab(tabs.lastIndex)
+        }
+        return tab
+    }
+
+    private fun switchToTab(index: Int) {
+        if (index !in tabs.indices) return
+        activeTabIndex = index
+        val active = tabs[index]
+        tabs.forEachIndexed { i, t ->
+            t.webView.visibility = if (i == index && !t.showingHome) View.VISIBLE else View.GONE
+        }
+        homeScrollView.visibility = if (active.showingHome) View.VISIBLE else View.GONE
+        progressBar.visibility = View.GONE
+        if (active.showingHome) {
+            urlInput.setText("")
+            urlInput.clearFocus()
+        } else {
+            urlInput.setText(active.url)
+        }
+    }
+
+    private fun switchToHome() {
+        val tab = currentTab() ?: return
+        tab.showingHome = true
+        tab.webView.visibility = View.GONE
+        homeScrollView.visibility = View.VISIBLE
+        progressBar.visibility = View.GONE
+        urlInput.setText("")
+        urlInput.clearFocus()
+        hideKeyboard()
+    }
+
+    private fun navigateToInput(rawInput: String) {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) return
+        hideKeyboard()
+        urlInput.clearFocus()
+
+        val targetUrl = when {
+            trimmed.startsWith("http://", ignoreCase = true) ||
+                trimmed.startsWith("https://", ignoreCase = true) -> trimmed
+            !trimmed.contains(' ') && trimmed.contains('.') -> "https://$trimmed"
+            else -> "https://www.google.com/search?q=${URLEncoder.encode(trimmed, "UTF-8")}"
+        }
+        loadUrlInActiveTab(targetUrl)
+    }
+
+    private fun loadUrlInActiveTab(url: String) {
+        val tab = currentTab() ?: createNewTab(switchTo = true, openHome = false)
+        tab.showingHome = false
+        tab.url = url
+        homeScrollView.visibility = View.GONE
+        tab.webView.visibility = View.VISIBLE
+        urlInput.setText(url)
+        tab.webView.loadUrl(url)
+    }
+
+    private fun hideKeyboard() {
+        val imm = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(urlInput.windowToken, 0)
+    }
+
+    private fun closeBrowserToDm() {
+        activity.finish()
+        @Suppress("DEPRECATION")
+        activity.overridePendingTransition(android.R.anim.fade_in, android.R.anim.slide_out_right)
+    }
+
+    private fun setFullscreen(enable: Boolean) {
+        isFullscreen = enable
+        capsuleWrapper.visibility = if (enable) View.GONE else View.VISIBLE
+        exitFullscreenPill.visibility = if (enable) View.VISIBLE else View.GONE
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val controller = activity.window?.insetsController
+            if (enable) {
+                controller?.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller?.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+            } else {
+                controller?.show(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            activity.window?.decorView?.systemUiVisibility = if (enable) {
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                    View.SYSTEM_UI_FLAG_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+            } else {
+                View.SYSTEM_UI_FLAG_VISIBLE
+            }
+        }
+    }
+
+    private fun applyOrientationMode() {
+        activity.requestedOrientation = when (orientationMode) {
+            1 -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            2 -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            else -> ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+        }
+    }
+
+    private fun orientationLabel(): String = when (orientationMode) {
+        1 -> "Lock Landscape"
+        2 -> "Lock Portrait"
+        else -> "System Auto-Rotate"
+    }
+
+    private fun applyTheme() {
+        val t = theme
+        rootContainer.setBackgroundColor(t.bg)
+        homeScrollView.setBackgroundColor(t.bg)
+        homeHeaderTitle.setTextColor(t.text)
+        homeHeaderSub.setTextColor(t.subtext)
+
+        capsuleBar.background = GradientDrawable().apply {
+            cornerRadius = dpf(28f)
+            setColor(t.surface)
+            setStroke(dp(1), t.border)
+        }
+
+        urlInput.setTextColor(t.text)
+        urlInput.setHintTextColor(t.subtext)
+
+        backIcon.strokeColor = t.text
+        homeIcon.strokeColor = t.text
+        expandIcon.strokeColor = t.text
+        moreIcon.dotColor = t.text
+
+        renderBookmarksGrid()
+    }
+
+    private fun showMenuDialog() {
+        val tab = currentTab()
+        val desktopLabel = if (tab?.desktopMode == true) "Desktop Site: On" else "Desktop Site: Off"
+
+        val items = arrayOf(
+            "Orientation: ${orientationLabel()}",
+            "Theme: ${theme.name}",
+            "New Tab",
+            "Switch Tab (${tabs.size})",
+            "Close Current Tab",
+            "Pin Current Page to Home",
+            "Reload Page",
+            desktopLabel
+        )
+
+        AlertDialog.Builder(activity)
+            .setTitle("Browser Controls")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> showOrientationPicker()
+                    1 -> {
+                        themeIndex = (themeIndex + 1) % BrowserThemes.ALL.size
+                        prefs.edit().putInt(KEY_THEME_INDEX, themeIndex).apply()
+                        applyTheme()
+                        Toast.makeText(activity, "Theme: ${theme.name}", Toast.LENGTH_SHORT).show()
+                    }
+                    2 -> createNewTab(switchTo = true, openHome = true)
+                    3 -> showTabSwitcher()
+                    4 -> closeCurrentTab()
+                    5 -> promptPinBookmark(prefillUrl = tab?.url?.takeIf { it.isNotBlank() } ?: "")
+                    6 -> {
+                        if (tab != null && !tab.showingHome) {
+                            tab.webView.reload()
+                        }
+                    }
+                    7 -> {
+                        if (tab != null) {
+                            tab.desktopMode = !tab.desktopMode
+                            tab.webView.settings.userAgentString = if (tab.desktopMode) DESKTOP_UA else null
+                            if (!tab.showingHome) tab.webView.reload()
+                            Toast.makeText(
+                                activity,
+                                if (tab.desktopMode) "Desktop Site enabled" else "Mobile Site enabled",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun showOrientationPicker() {
+        val options = arrayOf("System Auto-Rotate", "Lock Landscape", "Lock Portrait")
+        AlertDialog.Builder(activity)
+            .setTitle("Orientation Mode")
+            .setSingleChoiceItems(options, orientationMode) { dialog, which ->
+                orientationMode = which
+                prefs.edit().putInt(KEY_ORIENTATION, orientationMode).apply()
+                applyOrientationMode()
+                dialog.dismiss()
+            }
+            .show()
+    }
+
+    private fun showTabSwitcher() {
+        val labels = tabs.mapIndexed { idx, t ->
+            val prefix = if (idx == activeTabIndex) "• " else ""
+            val name = if (t.showingHome) "Bookmarks" else t.title
+            "$prefix${idx + 1}. $name"
+        }.toTypedArray()
+
+        AlertDialog.Builder(activity)
+            .setTitle("Open Tabs (${tabs.size})")
+            .setItems(labels) { _, which -> switchToTab(which) }
+            .setPositiveButton("New Tab") { _, _ -> createNewTab(switchTo = true, openHome = true) }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun closeCurrentTab() {
+        if (tabs.size <= 1) {
+            switchToHome()
+            return
+        }
+        val removed = tabs.removeAt(activeTabIndex)
+        try {
+            removed.webView.stopLoading()
+            stageContainer.removeView(removed.webView)
+            removed.webView.destroy()
+        } catch (_: Throwable) {
+        }
+        val nextIndex = activeTabIndex.coerceAtMost(tabs.lastIndex)
+        switchToTab(nextIndex)
+    }
+
+    private fun promptPinBookmark(prefillUrl: String) {
+        val layout = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+        val titleEdit = EditText(activity).apply {
+            hint = "Title (e.g. Poki)"
+            setText(currentTab()?.title?.takeIf { it != "New Tab" && !currentTab()!!.showingHome } ?: "")
+        }
+        val urlEdit = EditText(activity).apply {
+            hint = "URL (e.g. https://poki.com)"
+            setText(prefillUrl)
+            inputType = InputType.TYPE_TEXT_VARIATION_URI
+        }
+        layout.addView(titleEdit)
+        layout.addView(urlEdit)
+
+        AlertDialog.Builder(activity)
+            .setTitle("Pin Page to Home")
+            .setView(layout)
+            .setPositiveButton("Pin") { _, _ ->
+                val rawUrl = urlEdit.text.toString().trim()
+                val rawTitle = titleEdit.text.toString().trim().ifEmpty { rawUrl }
+                if (rawUrl.isNotEmpty()) {
+                    val normalized = if (rawUrl.startsWith("http://") || rawUrl.startsWith("https://")) {
+                        rawUrl
+                    } else {
+                        "https://$rawUrl"
+                    }
+                    bookmarks.add(BookmarkItem(rawTitle, normalized))
+                    saveBookmarks()
+                    renderBookmarksGrid()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun promptRemoveBookmark(index: Int, item: BookmarkItem) {
+        AlertDialog.Builder(activity)
+            .setTitle("Remove Bookmark")
+            .setMessage("Remove \"${item.title}\" from Bookmarks?")
+            .setPositiveButton("Remove") { _, _ ->
+                if (index in bookmarks.indices) {
+                    bookmarks.removeAt(index)
+                    saveBookmarks()
+                    renderBookmarksGrid()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun loadBookmarks() {
+        bookmarks.clear()
+        val raw = prefs.getString(KEY_BOOKMARKS, null)
+        if (raw == null) {
+            bookmarks.addAll(
+                listOf(
+                    BookmarkItem("Google", "https://www.google.com"),
+                    BookmarkItem("YouTube", "https://m.youtube.com"),
+                    BookmarkItem("GitHub", "https://github.com")
+                )
+            )
+            saveBookmarks()
+            return
+        }
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                bookmarks.add(BookmarkItem(obj.getString("title"), obj.getString("url")))
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun saveBookmarks() {
+        val arr = JSONArray()
+        bookmarks.forEach { b ->
+            arr.put(JSONObject().apply {
+                put("title", b.title)
+                put("url", b.url)
+            })
+        }
+        prefs.edit().putString(KEY_BOOKMARKS, arr.toString()).apply()
+    }
+}

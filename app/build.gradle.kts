@@ -4,11 +4,11 @@ plugins {
 }
 
 android {
-    namespace = "com.mod.igrecon"
+    namespace = "com.mod.igbrowser"
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.mod.igrecon"
+        applicationId = "com.mod.igbrowser"
         minSdk = 26
         targetSdk = 34
         versionCode = 1

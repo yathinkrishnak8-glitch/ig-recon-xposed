@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">IG Recon</string>
-    <string name="xposed_description">Diagnostic reconnaissance module for Instagram activity launches, Intent extras, and BrowserLite/WebView lifecycle.</string>
+    <string name="app_name">IG Browser</string>
+    <string name="xposed_description">Dormant DM-only edge-slide curvy in-app browser with multi-tab WebView, fullscreen game mode, and speed-dial bookmarks for Instagram.</string>
 </resources>
