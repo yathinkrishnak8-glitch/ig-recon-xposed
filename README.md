@@ -1,10 +1,11 @@
-# LSposed Module Example
+# IG Recon (`com.mod.igrecon`)
 
-An example LSposed (Xposed) module based on the ["RedClock" tutorial by rovo89](https://github.com/rovo89/XposedBridge/wiki/Development-tutorial) that works on recent Android versions.
+Minimal diagnostic LSPosed / Vector Xposed module targeting `com.instagram.android` for inspecting Activity launches, Intent extras, WebView/BrowserLite lifecycle, and BrowserLite toolbar view hierarchy.
 
-## What is LSposed?
-You can read about LSposed in their GitHub repository [here](https://github.com/LSPosed/LSPosed#introduction).
-
-## Screenshot
-
-<img src="./screenshot.png" width="480px"/>
+## Features
+- Hooks `com.instagram.android` (main process and `:browser` process)
+- Tracks `Activity.onResume` foreground activities
+- Intercepts `Instrumentation.execStartActivity` (ComponentName, Action, Data URI, Bundle extras)
+- Inspects `WebView.loadUrl` and `WebView.addJavascriptInterface`
+- Dumps top-anchored toolbar/header view hierarchy on `BrowserLiteActivity.onPostCreate`
+- Injects a draggable `"📋 Logs"` floating pill button into the active Activity window with Copy All / Clear / Close actions

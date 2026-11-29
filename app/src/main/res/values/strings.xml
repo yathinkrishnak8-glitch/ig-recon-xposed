@@ -1,7 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Statusbar Mod</string>
-    <string name="main_textview">Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.</string>
-    <string-array name="scope">
-        <item>com.android.systemui</item>
-    </string-array>
+    <string name="app_name">IG Recon</string>
+    <string name="xposed_description">Diagnostic reconnaissance module for Instagram activity launches, Intent extras, and BrowserLite/WebView lifecycle.</string>
 </resources>
