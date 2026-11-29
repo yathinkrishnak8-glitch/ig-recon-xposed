@@ -3,8 +3,10 @@ package com.mod.igbrowser
 import android.app.Activity
 import android.content.Intent
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
 import android.view.MotionEvent
@@ -35,7 +37,7 @@ class MainHook : IXposedHookLoadPackage {
         private const val EXTRA_FRAGMENT_NAME = "fragment_name"
         private const val FRAGMENT_DIRECT = "direct"
 
-        private const val EDGE_ZONE_RATIO = 0.10f
+        private const val EDGE_ZONE_RATIO = 0.14f
         private const val TRIGGER_DRAG_RATIO = 0.22f
         private const val TRIGGER_FLING_VELOCITY = -900f
     }
@@ -47,6 +49,8 @@ class MainHook : IXposedHookLoadPackage {
         var downY = 0f
         var velocityTracker: VelocityTracker? = null
         var indicatorView: View? = null
+        var handleView: View? = null
+        var exclusionInstalled = false
         val touchSlop = ViewConfiguration.get(activity).scaledTouchSlop
     }
 
@@ -74,9 +78,8 @@ class MainHook : IXposedHookLoadPackage {
                 val activity = param.thisObject as? Activity ?: return
                 val fragmentName = activity.intent?.getStringExtra(EXTRA_FRAGMENT_NAME)
                 if (fragmentName == FRAGMENT_DIRECT) {
-                    if (!dmActivities.containsKey(activity)) {
-                        dmActivities[activity] = EdgeSlideState(activity)
-                    }
+                    val state = dmActivities.getOrPut(activity) { EdgeSlideState(activity) }
+                    installEdgeExclusionAndHandle(state)
                 } else {
                     dmActivities.remove(activity)
                 }
@@ -162,6 +165,8 @@ class MainHook : IXposedHookLoadPackage {
                     }
                     if (dx < -state.touchSlop && abs(dx) > abs(dy)) {
                         state.dragging = true
+                        (state.activity.window?.decorView as? FrameLayout)
+                            ?.requestDisallowInterceptTouchEvent(true)
                     }
                 }
 
@@ -199,6 +204,54 @@ class MainHook : IXposedHookLoadPackage {
             }
 
             else -> return false
+        }
+    }
+
+    private fun installEdgeExclusionAndHandle(state: EdgeSlideState) {
+        if (state.exclusionInstalled) return
+        val decor = state.activity.window?.decorView as? FrameLayout ?: return
+        state.exclusionInstalled = true
+
+        val density = state.activity.resources.displayMetrics.density
+        fun applyExclusion(view: View) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && view.width > 0 && view.height > 0) {
+                val bandW = (48f * density).toInt()
+                val halfH = (100f * density).toInt() // 200dp total height (Android's per-edge limit)
+                val cy = view.height / 2
+                val rect = Rect(
+                    (view.width - bandW).coerceAtLeast(0),
+                    (cy - halfH).coerceAtLeast(0),
+                    view.width,
+                    (cy + halfH).coerceAtMost(view.height)
+                )
+                view.systemGestureExclusionRects = listOf(rect)
+            }
+        }
+
+        decor.post {
+            applyExclusion(decor)
+            if (state.handleView == null) {
+                val handle = View(state.activity).apply {
+                    background = GradientDrawable().apply {
+                        cornerRadius = 4f * density
+                        setColor(Color.parseColor("#55FFFFFF"))
+                    }
+                    alpha = 0.7f
+                }
+                val lp = FrameLayout.LayoutParams(
+                    (4f * density).toInt(),
+                    (44f * density).toInt(),
+                    Gravity.END or Gravity.CENTER_VERTICAL
+                ).apply {
+                    rightMargin = (2f * density).toInt()
+                }
+                decor.addView(handle, lp)
+                state.handleView = handle
+            }
+        }
+
+        decor.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+            applyExclusion(v)
         }
     }
 
