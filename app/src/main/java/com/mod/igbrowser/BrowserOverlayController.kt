@@ -54,7 +54,8 @@ private data class BrowserTab(
 @SuppressLint("SetJavaScriptEnabled")
 class BrowserOverlayController(
     private val activity: Activity,
-    private val contentRoot: FrameLayout
+    private val contentRoot: FrameLayout,
+    private val onCloseRequested: (() -> Unit)? = null
 ) {
     companion object {
         private const val PREFS_NAME = "ig_curvy_browser_prefs"
@@ -72,7 +73,9 @@ class BrowserOverlayController(
     private val theme: BrowserTheme get() = BrowserThemes.ALL[themeIndex]
 
     private var orientationMode = prefs.getInt(KEY_ORIENTATION, 0) // 0=auto, 1=landscape, 2=portrait
+    private var savedActivityOrientation: Int = activity.requestedOrientation
     private var isFullscreen = false
+    private var isOverlayVisible = false
     private var nextTabId = 1
 
     private val tabs = mutableListOf<BrowserTab>()
@@ -102,19 +105,62 @@ class BrowserOverlayController(
 
     fun mount() {
         loadBookmarks()
-        applyOrientationMode()
         buildUi()
         createNewTab(switchTo = true, openHome = true)
         applyTheme()
+        show()
+    }
+
+    fun isVisible(): Boolean = isOverlayVisible
+
+    fun show() {
+        if (isOverlayVisible) return
+        isOverlayVisible = true
+        savedActivityOrientation = activity.requestedOrientation
+        applyOrientationMode()
+
+        val width = activity.resources.displayMetrics.widthPixels.toFloat().coerceAtLeast(300f)
+        rootContainer.visibility = View.VISIBLE
+        rootContainer.alpha = 1f
+        rootContainer.translationX = -width
+        rootContainer.animate()
+            .translationX(0f)
+            .setDuration(230L)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
+        rootContainer.requestFocus()
+    }
+
+    fun hide() {
+        if (!isOverlayVisible) return
+        isOverlayVisible = false
+        hideKeyboard()
+        if (isFullscreen) {
+            setFullscreen(false)
+        }
+        activity.requestedOrientation = savedActivityOrientation
+
+        val width = activity.resources.displayMetrics.widthPixels.toFloat().coerceAtLeast(300f)
+        rootContainer.animate()
+            .translationX(-width)
+            .setDuration(200L)
+            .setInterpolator(DecelerateInterpolator())
+            .withEndAction {
+                if (!isOverlayVisible) {
+                    rootContainer.visibility = View.GONE
+                }
+            }
+            .start()
     }
 
     fun handleBackPressed(): Boolean {
+        if (!isOverlayVisible) return false
         if (isFullscreen) {
             setFullscreen(false)
             return true
         }
-        val tab = currentTab() ?: return false
-        if (!tab.showingHome && tab.webView.canGoBack()) {
+        val tab = currentTab()
+        if (tab != null && !tab.showingHome && tab.webView.canGoBack()) {
             tab.webView.goBack()
             return true
         }
@@ -147,6 +193,15 @@ class BrowserOverlayController(
             )
             isClickable = true
             isFocusable = true
+            isFocusableInTouchMode = true
+            elevation = dpf(24f)
+            setOnKeyListener { _, keyCode, event ->
+                if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP && isOverlayVisible) {
+                    handleBackPressed()
+                } else {
+                    false
+                }
+            }
         }
 
         mainColumn = LinearLayout(activity).apply {
@@ -293,14 +348,6 @@ class BrowserOverlayController(
         rootContainer.addView(exitFullscreenPill, exitParams)
 
         contentRoot.addView(rootContainer)
-        rootContainer.alpha = 0f
-        rootContainer.translationX = -dpf(40f)
-        rootContainer.animate()
-            .alpha(1f)
-            .translationX(0f)
-            .setDuration(200L)
-            .setInterpolator(DecelerateInterpolator())
-            .start()
     }
 
     private fun getTopSafePadding(): Int {
@@ -590,9 +637,11 @@ class BrowserOverlayController(
     }
 
     private fun closeBrowserToDm() {
-        activity.finish()
-        @Suppress("DEPRECATION")
-        activity.overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
+        if (onCloseRequested != null) {
+            onCloseRequested.invoke()
+        } else {
+            hide()
+        }
     }
 
     private fun setFullscreen(enable: Boolean) {

@@ -2,20 +2,17 @@ package com.mod.igbrowser
 
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.content.Intent
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
-import android.net.Uri
 import android.os.Build
-import android.os.Bundle
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
-import android.view.ViewGroup
 import android.widget.FrameLayout
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
@@ -30,13 +27,6 @@ class MainHook : IXposedHookLoadPackage {
     companion object {
         private const val TARGET_PACKAGE = "com.instagram.android"
         private const val MODAL_ACTIVITY_CLASS = "com.instagram.modal.ModalActivity"
-        private const val BROWSER_ACTIVITY_CLASS =
-            "com.instagram.inappbrowser.fragments.BrowserLiteInMainProcessIGActivity"
-
-        private const val EXTRA_CUSTOM_BROWSER = "IG_CUSTOM_CURVY_BROWSER"
-        private const val EXTRA_DISABLE_SWIPE_CLOSE = "BrowserLiteIntent.EXTRA_SHOULD_DISABLE_SWIPE_TO_CLOSE"
-        private const val EXTRA_SHOW_MINIMIZE = "BrowserLiteIntent.EXTRA_SHOULD_SHOW_MINIMIZE_BUTTON_ON_FULL_SCREEN"
-        private const val EXTRA_SESSION_TOKEN = "IgSessionManager.SESSION_TOKEN_KEY"
         private const val EXTRA_FRAGMENT_NAME = "fragment_name"
 
         private const val HANDLE_STRIP_TAG = "ig_browser_left_edge_strip"
@@ -65,16 +55,20 @@ class MainHook : IXposedHookLoadPackage {
         if (lpparam.processName != TARGET_PACKAGE) return
 
         hookDmActivities()
-        hookBrowserActivity(lpparam.classLoader)
     }
 
     private fun isDmActivity(activity: Activity): Boolean {
-        val className = activity.javaClass.name
-        if (className == MODAL_ACTIVITY_CLASS) {
-            val fragmentName = activity.intent?.getStringExtra(EXTRA_FRAGMENT_NAME) ?: return false
-            return fragmentName.contains("direct", ignoreCase = true)
+        return try {
+            val className = activity.javaClass.name
+            if (className == MODAL_ACTIVITY_CLASS) {
+                val fragmentName = activity.intent?.getStringExtra(EXTRA_FRAGMENT_NAME) ?: return false
+                fragmentName.contains("direct", ignoreCase = true)
+            } else {
+                className.contains("Direct", ignoreCase = true)
+            }
+        } catch (_: Throwable) {
+            false
         }
-        return className.contains("Direct", ignoreCase = true)
     }
 
     private fun hookDmActivities() {
@@ -106,6 +100,7 @@ class MainHook : IXposedHookLoadPackage {
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         val activity = param.thisObject as? Activity ?: return
+                        if (browserControllers[activity]?.isVisible() == true) return
                         val state = dmActivities[activity] ?: return
                         val event = param.args[0] as? MotionEvent ?: return
                         if (handleEdgeTouch(state, event, fromStrip = false)) {
@@ -121,6 +116,45 @@ class MainHook : IXposedHookLoadPackage {
         try {
             XposedHelpers.findAndHookMethod(
                 Activity::class.java,
+                "dispatchKeyEvent",
+                KeyEvent::class.java,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val activity = param.thisObject as? Activity ?: return
+                        val controller = browserControllers[activity] ?: return
+                        if (!controller.isVisible()) return
+                        val event = param.args[0] as? KeyEvent ?: return
+                        if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+                            if (controller.handleBackPressed()) {
+                                param.result = true
+                            }
+                        }
+                    }
+                }
+            )
+        } catch (_: Throwable) {
+        }
+
+        try {
+            XposedHelpers.findAndHookMethod(
+                Activity::class.java,
+                "onBackPressed",
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val activity = param.thisObject as? Activity ?: return
+                        val controller = browserControllers[activity] ?: return
+                        if (controller.handleBackPressed()) {
+                            param.result = null
+                        }
+                    }
+                }
+            )
+        } catch (_: Throwable) {
+        }
+
+        try {
+            XposedHelpers.findAndHookMethod(
+                Activity::class.java,
                 "onDestroy",
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
@@ -128,6 +162,7 @@ class MainHook : IXposedHookLoadPackage {
                         val state = dmActivities.remove(activity)
                         state?.velocityTracker?.recycle()
                         state?.velocityTracker = null
+                        browserControllers.remove(activity)?.destroy()
                     }
                 }
             )
@@ -147,7 +182,6 @@ class MainHook : IXposedHookLoadPackage {
             override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
                 super.onLayout(changed, left, top, right, bottom)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && width > 0 && height > 0) {
-                    // Exclude the entire 28dp x 180dp strip from Android's left-edge system Back gesture
                     systemGestureExclusionRects = listOf(Rect(0, 0, width, height))
                 }
             }
@@ -170,6 +204,7 @@ class MainHook : IXposedHookLoadPackage {
         strip.addView(pill, pillLp)
 
         strip.setOnTouchListener { _, event ->
+            if (browserControllers[state.activity]?.isVisible() == true) return@setOnTouchListener false
             handleEdgeTouch(state, event, fromStrip = true)
             true
         }
@@ -182,7 +217,6 @@ class MainHook : IXposedHookLoadPackage {
             ) {
                 decor.addView(strip, stripLp)
                 state.handleStrip = strip
-                // Also apply exclusion rect directly on decorView for the middle-left band
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && decor.width > 0 && decor.height > 0) {
                     val cy = decor.height / 2
                     val halfH = dp(100)
@@ -272,7 +306,7 @@ class MainHook : IXposedHookLoadPackage {
                     val isTapOnStrip = fromStrip && !wasDragging && abs(dx) < state.touchSlop
                     val isDragTrigger = wasDragging && (dx >= screenWidth * TRIGGER_DRAG_RATIO || velocityX > TRIGGER_FLING_VELOCITY)
                     if (isTapOnStrip || isDragTrigger) {
-                        launchCurvyBrowser(state.activity)
+                        openCurvyBrowserOverlay(state.activity)
                     }
                     return wasDragging || fromStrip
                 }
@@ -320,101 +354,23 @@ class MainHook : IXposedHookLoadPackage {
         }
     }
 
-    private fun launchCurvyBrowser(activity: Activity) {
+    private fun openCurvyBrowserOverlay(activity: Activity) {
+        if (activity.isFinishing || activity.isDestroyed) return
         try {
-            val browserClass = activity.classLoader.loadClass(BROWSER_ACTIVITY_CLASS)
-            val intent = Intent(activity, browserClass).apply {
-                data = Uri.parse("about:blank")
-                putExtra(EXTRA_CUSTOM_BROWSER, true)
-                putExtra(EXTRA_DISABLE_SWIPE_CLOSE, true)
-                putExtra(EXTRA_SHOW_MINIMIZE, false)
+            val existing = browserControllers[activity]
+            if (existing != null) {
+                existing.show()
+                return
             }
 
-            val sessionToken = activity.intent?.getStringExtra(EXTRA_SESSION_TOKEN)
-            if (!sessionToken.isNullOrEmpty()) {
-                intent.putExtra(EXTRA_SESSION_TOKEN, sessionToken)
+            val contentRoot = activity.findViewById<FrameLayout>(android.R.id.content) ?: return
+            val controller = BrowserOverlayController(activity, contentRoot) {
+                browserControllers[activity]?.hide()
             }
-
-            activity.startActivity(intent)
-            @Suppress("DEPRECATION")
-            activity.overridePendingTransition(android.R.anim.slide_in_left, android.R.anim.fade_out)
+            browserControllers[activity] = controller
+            controller.mount()
         } catch (t: Throwable) {
-            XposedBridge.log("[IG-Browser] Failed launching browser host: ${t.message}")
-        }
-    }
-
-    private fun hookBrowserActivity(classLoader: ClassLoader) {
-        val browserClass = try {
-            XposedHelpers.findClass(BROWSER_ACTIVITY_CLASS, classLoader)
-        } catch (t: Throwable) {
-            XposedBridge.log("[IG-Browser] BrowserLiteInMainProcessIGActivity not found: ${t.message}")
-            return
-        }
-
-        try {
-            XposedBridge.hookAllMethods(
-                browserClass,
-                "onPostCreate",
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        val activity = param.thisObject as? Activity ?: return
-                        if (activity.intent?.getBooleanExtra(EXTRA_CUSTOM_BROWSER, false) != true) return
-                        if (browserControllers.containsKey(activity)) return
-
-                        val chromeId = activity.resources.getIdentifier(
-                            "browser_chrome_container",
-                            "id",
-                            TARGET_PACKAGE
-                        )
-                        if (chromeId != 0) {
-                            activity.findViewById<View>(chromeId)?.visibility = View.GONE
-                        }
-
-                        val contentRoot = activity.findViewById<FrameLayout>(android.R.id.content) ?: return
-                        try {
-                            val controller = BrowserOverlayController(activity, contentRoot)
-                            browserControllers[activity] = controller
-                            controller.mount()
-                        } catch (t: Throwable) {
-                            XposedBridge.log("[IG-Browser] Failed mounting BrowserOverlayController: ${t.message}")
-                        }
-                    }
-                }
-            )
-        } catch (t: Throwable) {
-            XposedBridge.log("[IG-Browser] Failed hooking Browser onPostCreate: ${t.message}")
-        }
-
-        try {
-            XposedHelpers.findAndHookMethod(
-                browserClass,
-                "onBackPressed",
-                object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        val activity = param.thisObject as? Activity ?: return
-                        val controller = browserControllers[activity] ?: return
-                        if (controller.handleBackPressed()) {
-                            param.result = null
-                        }
-                    }
-                }
-            )
-        } catch (t: Throwable) {
-            XposedBridge.log("[IG-Browser] Failed hooking Browser onBackPressed: ${t.message}")
-        }
-
-        try {
-            XposedHelpers.findAndHookMethod(
-                browserClass,
-                "onDestroy",
-                object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        val activity = param.thisObject as? Activity ?: return
-                        browserControllers.remove(activity)?.destroy()
-                    }
-                }
-            )
-        } catch (_: Throwable) {
+            XposedBridge.log("[IG-Browser] Failed opening browser overlay: ${t.message}")
         }
     }
 }
