@@ -226,3 +226,97 @@ class PlusDrawable(density: Float, color: Int) : BaseStrokeDrawable(density, col
         canvas.drawLine(cx, cy - half, cx, cy + half, paint)
     }
 }
+
+class ChevronRightDrawable(density: Float, color: Int) : BaseStrokeDrawable(density, color) {
+    private val path = Path()
+    override fun draw(canvas: Canvas) {
+        val b = bounds
+        val w = b.width().toFloat()
+        val h = b.height().toFloat()
+        path.reset()
+        path.moveTo(b.left + w * 0.38f, b.top + h * 0.24f)
+        path.lineTo(b.left + w * 0.66f, b.top + h * 0.50f)
+        path.lineTo(b.left + w * 0.38f, b.top + h * 0.76f)
+        canvas.drawPath(path, paint)
+    }
+}
+
+class SearchDrawable(density: Float, color: Int) : BaseStrokeDrawable(density, color) {
+    override fun draw(canvas: Canvas) {
+        val b = bounds
+        val w = b.width().toFloat()
+        val h = b.height().toFloat()
+        val cx = b.left + w * 0.44f
+        val cy = b.top + h * 0.44f
+        val r = w.coerceAtMost(h) * 0.22f
+        canvas.drawCircle(cx, cy, r, paint)
+        canvas.drawLine(cx + r * 0.72f, cy + r * 0.72f, b.left + w * 0.78f, b.top + h * 0.78f, paint)
+    }
+}
+
+class AiSparkleDrawable(density: Float, color: Int) : BaseStrokeDrawable(density, color) {
+    private val path = Path()
+    override fun draw(canvas: Canvas) {
+        val b = bounds
+        val cx = b.exactCenterX()
+        val cy = b.exactCenterY()
+        val r = b.width().coerceAtMost(b.height()) * 0.32f
+        val ir = r * 0.28f
+        path.reset()
+        path.moveTo(cx, cy - r)
+        path.quadTo(cx + ir * 0.4f, cy - ir * 0.4f, cx + r, cy)
+        path.quadTo(cx + ir * 0.4f, cy + ir * 0.4f, cx, cy + r)
+        path.quadTo(cx - ir * 0.4f, cy + ir * 0.4f, cx - r, cy)
+        path.quadTo(cx - ir * 0.4f, cy - ir * 0.4f, cx, cy - r)
+        path.close()
+        canvas.drawPath(path, paint)
+    }
+}
+
+class IncognitoDrawable(density: Float, color: Int) : BaseStrokeDrawable(density, color) {
+    private val path = Path()
+    override fun draw(canvas: Canvas) {
+        val b = bounds
+        val w = b.width().toFloat()
+        val h = b.height().toFloat()
+        // Hat brim
+        canvas.drawLine(b.left + w * 0.16f, b.top + h * 0.46f, b.left + w * 0.84f, b.top + h * 0.46f, paint)
+        // Hat crown
+        path.reset()
+        path.moveTo(b.left + w * 0.28f, b.top + h * 0.46f)
+        path.lineTo(b.left + w * 0.36f, b.top + h * 0.22f)
+        path.lineTo(b.left + w * 0.64f, b.top + h * 0.22f)
+        path.lineTo(b.left + w * 0.72f, b.top + h * 0.46f)
+        canvas.drawPath(path, paint)
+        // Glasses
+        val r = w * 0.11f
+        val gy = b.top + h * 0.66f
+        canvas.drawCircle(b.left + w * 0.34f, gy, r, paint)
+        canvas.drawCircle(b.left + w * 0.66f, gy, r, paint)
+        canvas.drawLine(b.left + w * 0.45f, gy, b.left + w * 0.55f, gy, paint)
+    }
+}
+
+class CloseDrawable(density: Float, color: Int) : BaseStrokeDrawable(density, color) {
+    override fun draw(canvas: Canvas) {
+        val b = bounds
+        val w = b.width().toFloat()
+        val h = b.height().toFloat()
+        val l = b.left + w * 0.28f
+        val r = b.left + w * 0.72f
+        val t = b.top + h * 0.28f
+        val bt = b.top + h * 0.72f
+        canvas.drawLine(l, t, r, bt, paint)
+        canvas.drawLine(r, t, l, bt, paint)
+    }
+}
+
+class ResizeGripDrawable(density: Float, color: Int) : BaseStrokeDrawable(density, color) {
+    override fun draw(canvas: Canvas) {
+        val b = bounds
+        val w = b.width().toFloat()
+        val h = b.height().toFloat()
+        canvas.drawLine(b.left + w * 0.35f, b.top + h * 0.82f, b.left + w * 0.82f, b.top + h * 0.35f, paint)
+        canvas.drawLine(b.left + w * 0.58f, b.top + h * 0.82f, b.left + w * 0.82f, b.top + h * 0.58f, paint)
+    }
+}

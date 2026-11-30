@@ -14,6 +14,7 @@ import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
@@ -48,10 +49,11 @@ private data class BrowserTab(
     var url: String = "",
     var showingHome: Boolean = true,
     var desktopMode: Boolean = false,
+    var isIncognito: Boolean = false,
     val webView: WebView
 )
 
-@SuppressLint("SetJavaScriptEnabled")
+@SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
 class BrowserOverlayController(
     private val activity: Activity,
     private val contentRoot: FrameLayout,
@@ -68,14 +70,17 @@ class BrowserOverlayController(
 
     private val density = activity.resources.displayMetrics.density
     private val prefs = activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val fastInterp = DecelerateInterpolator(1.6f)
 
     private var themeIndex = prefs.getInt(KEY_THEME_INDEX, 0).coerceIn(0, BrowserThemes.ALL.lastIndex)
     private val theme: BrowserTheme get() = BrowserThemes.ALL[themeIndex]
 
-    private var orientationMode = prefs.getInt(KEY_ORIENTATION, 0) // 0=auto, 1=landscape, 2=portrait
+    private var orientationMode = prefs.getInt(KEY_ORIENTATION, 0)
     private var savedActivityOrientation: Int = activity.requestedOrientation
     private var isFullscreen = false
+    private var isPipMode = false
     private var isOverlayVisible = false
+    private var isIncognitoMode = false
     private var nextTabId = 1
 
     private val tabs = mutableListOf<BrowserTab>()
@@ -90,43 +95,86 @@ class BrowserOverlayController(
     private lateinit var backIcon: ChevronLeftDrawable
     private lateinit var homeIcon: HomeDrawable
     private lateinit var expandIcon: ExpandDrawable
+    private lateinit var toDmIcon: ChevronRightDrawable
     private lateinit var moreIcon: MoreDotsDrawable
     private lateinit var urlInput: EditText
     private lateinit var progressBar: ProgressBar
     private lateinit var stageContainer: FrameLayout
+
+    // Homepage (Chrome-like Search + AI + Incognito + Bookmarks)
     private lateinit var homeScrollView: ScrollView
     private lateinit var homeContent: LinearLayout
+    private lateinit var homeSearchCard: LinearLayout
+    private lateinit var homeSearchIcon: SearchDrawable
+    private lateinit var homeSearchInput: EditText
+    private lateinit var aiSearchBtn: LinearLayout
+    private lateinit var aiSparkleIcon: AiSparkleDrawable
+    private lateinit var aiSearchLabel: TextView
+    private lateinit var incognitoBtn: ImageView
+    private lateinit var incognitoIcon: IncognitoDrawable
+    private lateinit var incognitoBanner: TextView
     private lateinit var homeHeaderTitle: TextView
     private lateinit var homeHeaderSub: TextView
     private lateinit var bookmarksGrid: GridLayout
+
+    // Fullscreen Exit Pill
     private lateinit var exitFullscreenPill: LinearLayout
     private lateinit var exitFullscreenIcon: CollapseDrawable
     private lateinit var exitFullscreenLabel: TextView
 
+    // PiP Chrome
+    private lateinit var pipTopBar: LinearLayout
+    private lateinit var pipTitleView: TextView
+    private lateinit var pipExpandIcon: ExpandDrawable
+    private lateinit var pipCloseIcon: CloseDrawable
+    private lateinit var pipResizeHandle: ImageView
+    private lateinit var pipResizeIcon: ResizeGripDrawable
+
+    // Dynamic Island Notification Pill
+    private lateinit var islandPill: LinearLayout
+    private lateinit var islandAvatar: TextView
+    private lateinit var islandSender: TextView
+    private lateinit var islandMessage: TextView
+    private var islandHideRunnable: Runnable? = null
+
     fun mount() {
         loadBookmarks()
         buildUi()
-        createNewTab(switchTo = true, openHome = true)
+        createNewTab(switchTo = true, openHome = true, incognito = false)
         applyTheme()
         show()
     }
 
     fun isVisible(): Boolean = isOverlayVisible
 
+    fun isInPip(): Boolean = isPipMode
+
     fun show() {
-        if (isOverlayVisible) return
+        if (isOverlayVisible) {
+            if (isPipMode) setPipMode(false)
+            return
+        }
         isOverlayVisible = true
         savedActivityOrientation = activity.requestedOrientation
         applyOrientationMode()
 
-        val width = activity.resources.displayMetrics.widthPixels.toFloat().coerceAtLeast(300f)
         rootContainer.visibility = View.VISIBLE
+        rootContainer.isClickable = !isPipMode
+        rootContainer.isFocusable = !isPipMode
+
+        if (isPipMode) {
+            rootContainer.alpha = 1f
+            rootContainer.translationX = 0f
+            return
+        }
+
+        val width = activity.resources.displayMetrics.widthPixels.toFloat().coerceAtLeast(300f)
         rootContainer.alpha = 1f
         rootContainer.translationX = -width
         rootContainer.animate()
             .translationX(0f)
-            .setDuration(230L)
-            .setInterpolator(DecelerateInterpolator())
+            .setDuration(160L)
+            .setInterpolator(fastInterp)
             .start()
         rootContainer.requestFocus()
     }
@@ -140,14 +188,24 @@ class BrowserOverlayController(
         }
         activity.requestedOrientation = savedActivityOrientation
 
+        // Keep background media/audio/JS alive: use INVISIBLE instead of GONE so WebView doesn't suspend!
+        if (isPipMode) {
+            rootContainer.visibility = View.INVISIBLE
+            rootContainer.isClickable = false
+            rootContainer.isFocusable = false
+            return
+        }
+
         val width = activity.resources.displayMetrics.widthPixels.toFloat().coerceAtLeast(300f)
+        rootContainer.isClickable = false
+        rootContainer.isFocusable = false
         rootContainer.animate()
             .translationX(-width)
-            .setDuration(200L)
-            .setInterpolator(DecelerateInterpolator())
+            .setDuration(140L)
+            .setInterpolator(fastInterp)
             .withEndAction {
                 if (!isOverlayVisible) {
-                    rootContainer.visibility = View.GONE
+                    rootContainer.visibility = View.INVISIBLE
                 }
             }
             .start()
@@ -155,6 +213,9 @@ class BrowserOverlayController(
 
     fun handleBackPressed(): Boolean {
         if (!isOverlayVisible) return false
+        if (isPipMode) {
+            return false // In PiP mode, let system Back work on DM!
+        }
         if (isFullscreen) {
             setFullscreen(false)
             return true
@@ -164,11 +225,55 @@ class BrowserOverlayController(
             tab.webView.goBack()
             return true
         }
+        if (tab != null && !tab.showingHome) {
+            switchToHome()
+            return true
+        }
         closeBrowserToDm()
         return true
     }
 
+    fun showDynamicIslandNotification(sender: String, message: String) {
+        if (!isOverlayVisible || isPipMode) return
+        rootContainer.post {
+            if (!isOverlayVisible) return@post
+            islandHideRunnable?.let { islandPill.removeCallbacks(it) }
+
+            islandAvatar.text = sender.firstOrNull()?.uppercaseChar()?.toString() ?: "M"
+            islandSender.text = sender
+            islandMessage.text = message
+
+            islandPill.visibility = View.VISIBLE
+            islandPill.alpha = 0f
+            islandPill.scaleX = 0.82f
+            islandPill.scaleY = 0.82f
+            islandPill.translationY = -dpf(18f)
+            islandPill.animate()
+                .alpha(1f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .translationY(0f)
+                .setDuration(180L)
+                .setInterpolator(fastInterp)
+                .start()
+
+            val hideTask = Runnable {
+                islandPill.animate()
+                    .alpha(0f)
+                    .scaleX(0.88f)
+                    .scaleY(0.88f)
+                    .translationY(-dpf(14f))
+                    .setDuration(150L)
+                    .withEndAction { islandPill.visibility = View.GONE }
+                    .start()
+            }
+            islandHideRunnable = hideTask
+            islandPill.postDelayed(hideTask, 4500L)
+        }
+    }
+
     fun destroy() {
+        islandHideRunnable?.let { islandPill.removeCallbacks(it) }
         tabs.forEach { tab ->
             try {
                 tab.webView.stopLoading()
@@ -182,7 +287,6 @@ class BrowserOverlayController(
 
     private fun dp(v: Int): Int = (v * density).toInt()
     private fun dpf(v: Float): Float = v * density
-
     private fun currentTab(): BrowserTab? = tabs.getOrNull(activeTabIndex)
 
     private fun buildUi() {
@@ -196,7 +300,7 @@ class BrowserOverlayController(
             isFocusableInTouchMode = true
             elevation = dpf(24f)
             setOnKeyListener { _, keyCode, event ->
-                if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP && isOverlayVisible) {
+                if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP && isOverlayVisible && !isPipMode) {
                     handleBackPressed()
                 } else {
                     false
@@ -212,42 +316,50 @@ class BrowserOverlayController(
             )
         }
 
+        // PiP Top Drag Bar (visible only in PiP mode)
+        buildPipTopBar()
+        mainColumn.addView(pipTopBar)
+
         // Top capsule address bar wrapper
         capsuleWrapper = FrameLayout(activity).apply {
-            setPadding(dp(12), getTopSafePadding(), dp(12), dp(8))
+            setPadding(dp(10), getTopSafePadding(), dp(10), dp(8))
         }
 
         capsuleBar = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(6), dp(4), dp(6), dp(4))
+            setPadding(dp(4), dp(3), dp(4), dp(3))
             elevation = dpf(6f)
         }
 
         backIcon = ChevronLeftDrawable(density, theme.text)
         homeIcon = HomeDrawable(density, theme.text)
         expandIcon = ExpandDrawable(density, theme.text)
+        toDmIcon = ChevronRightDrawable(density, theme.text)
         moreIcon = MoreDotsDrawable(density, theme.text)
 
+        // 1. Back in Page (<)
         val btnBack = makeIconButton(backIcon) {
             val tab = currentTab()
             if (tab != null && !tab.showingHome && tab.webView.canGoBack()) {
                 tab.webView.goBack()
-            } else {
-                closeBrowserToDm()
+            } else if (tab != null && !tab.showingHome) {
+                switchToHome()
             }
         }
 
+        // 2. Home
         val btnHome = makeIconButton(homeIcon) {
             switchToHome()
         }
 
+        // 3. URL / Search input
         urlInput = EditText(activity).apply {
             hint = "Search or enter URL"
             setSingleLine(true)
             background = null
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setPadding(dp(8), dp(8), dp(8), dp(8))
+            setPadding(dp(6), dp(8), dp(6), dp(8))
             imeOptions = EditorInfo.IME_ACTION_GO
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             setSelectAllOnFocus(true)
@@ -263,13 +375,19 @@ class BrowserOverlayController(
                 }
             }
         }
-
         val urlParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
 
+        // 4. Fullscreen Game Expand
         val btnExpand = makeIconButton(expandIcon) {
             setFullscreen(true)
         }
 
+        // 5. Return to DM (>) between Fullscreen and 3-Dots (keeps media/progress alive!)
+        val btnToDm = makeIconButton(toDmIcon) {
+            closeBrowserToDm()
+        }
+
+        // 6. 3-Dots Menu
         val btnMore = makeIconButton(moreIcon) {
             showMenuDialog()
         }
@@ -278,14 +396,12 @@ class BrowserOverlayController(
         capsuleBar.addView(btnHome)
         capsuleBar.addView(urlInput, urlParams)
         capsuleBar.addView(btnExpand)
+        capsuleBar.addView(btnToDm)
         capsuleBar.addView(btnMore)
 
         capsuleWrapper.addView(
             capsuleBar,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(48)
-            )
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46))
         )
 
         progressBar = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
@@ -295,11 +411,7 @@ class BrowserOverlayController(
         }
 
         stageContainer = FrameLayout(activity).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                0,
-                1f
-            )
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
 
         buildHomeView()
@@ -310,7 +422,133 @@ class BrowserOverlayController(
         mainColumn.addView(stageContainer)
         rootContainer.addView(mainColumn)
 
-        // Fullscreen Exit Pill (hidden by default)
+        // Fullscreen Exit Pill
+        buildFullscreenExitPill()
+        rootContainer.addView(exitFullscreenPill)
+
+        // PiP Resize/Stretch Corner Handle
+        buildPipResizeHandle()
+        rootContainer.addView(pipResizeHandle)
+
+        // Dynamic Island DM Notification Pill
+        buildDynamicIslandPill()
+        rootContainer.addView(islandPill)
+
+        contentRoot.addView(rootContainer)
+    }
+
+    private fun buildPipTopBar() {
+        pipExpandIcon = ExpandDrawable(density, Color.WHITE)
+        pipCloseIcon = CloseDrawable(density, Color.WHITE)
+
+        pipTopBar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding(dp(10), dp(4), dp(6), dp(4))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(34))
+        }
+
+        pipTitleView = TextView(activity).apply {
+            text = "Mini Browser"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val expandBtn = ImageView(activity).apply {
+            setImageDrawable(pipExpandIcon)
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            layoutParams = LinearLayout.LayoutParams(dp(28), dp(28))
+            setOnClickListener { setPipMode(false) }
+        }
+
+        val closeBtn = ImageView(activity).apply {
+            setImageDrawable(pipCloseIcon)
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            layoutParams = LinearLayout.LayoutParams(dp(28), dp(28))
+            setOnClickListener {
+                setPipMode(false)
+                hide()
+            }
+        }
+
+        pipTopBar.addView(pipTitleView)
+        pipTopBar.addView(expandBtn)
+        pipTopBar.addView(closeBtn)
+
+        // Dragging pipTopBar moves rootContainer freely over DM
+        var downRawX = 0f
+        var downRawY = 0f
+        var startX = 0f
+        var startY = 0f
+        pipTopBar.setOnTouchListener { _, event ->
+            if (!isPipMode) return@setOnTouchListener false
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    startX = rootContainer.x
+                    startY = rootContainer.y
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val maxX = (contentRoot.width - rootContainer.width).toFloat().coerceAtLeast(0f)
+                    val maxY = (contentRoot.height - rootContainer.height).toFloat().coerceAtLeast(0f)
+                    rootContainer.x = (startX + (event.rawX - downRawX)).coerceIn(0f, maxX)
+                    rootContainer.y = (startY + (event.rawY - downRawY)).coerceIn(0f, maxY)
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun buildPipResizeHandle() {
+        pipResizeIcon = ResizeGripDrawable(density, Color.WHITE)
+        pipResizeHandle = ImageView(activity).apply {
+            setImageDrawable(pipResizeIcon)
+            visibility = View.GONE
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            elevation = dpf(14f)
+            layoutParams = FrameLayout.LayoutParams(dp(26), dp(26), Gravity.BOTTOM or Gravity.END)
+        }
+
+        var downRawX = 0f
+        var downRawY = 0f
+        var startW = 0
+        var startH = 0
+        pipResizeHandle.setOnTouchListener { _, event ->
+            if (!isPipMode) return@setOnTouchListener false
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    startW = rootContainer.width
+                    startH = rootContainer.height
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val minW = dp(160)
+                    val minH = dp(200)
+                    val maxW = (contentRoot.width - rootContainer.x.toInt()).coerceAtLeast(minW)
+                    val maxH = (contentRoot.height - rootContainer.y.toInt()).coerceAtLeast(minH)
+                    val newW = (startW + (event.rawX - downRawX).toInt()).coerceIn(minW, maxW)
+                    val newH = (startH + (event.rawY - downRawY).toInt()).coerceIn(minH, maxH)
+                    val lp = rootContainer.layoutParams
+                    lp.width = newW
+                    lp.height = newH
+                    rootContainer.layoutParams = lp
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun buildFullscreenExitPill() {
         exitFullscreenIcon = CollapseDrawable(density, Color.WHITE)
         exitFullscreenLabel = TextView(activity).apply {
             text = "Exit"
@@ -337,31 +575,92 @@ class BrowserOverlayController(
             addView(exitIconView)
             addView(exitFullscreenLabel)
             setOnClickListener { setFullscreen(false) }
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                topMargin = dp(12)
+            }
         }
-        val exitParams = FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            topMargin = dp(12)
-        }
-        rootContainer.addView(exitFullscreenPill, exitParams)
+    }
 
-        contentRoot.addView(rootContainer)
+    private fun buildDynamicIslandPill() {
+        islandPill = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding(dp(10), dp(8), dp(14), dp(8))
+            elevation = dpf(20f)
+            background = GradientDrawable().apply {
+                cornerRadius = dpf(26f)
+                setColor(Color.parseColor("#CC14161D"))
+                setStroke(dp(1), Color.parseColor("#4DFFFFFF"))
+            }
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                topMargin = getTopSafePadding() + dp(52)
+                leftMargin = dp(20)
+                rightMargin = dp(20)
+            }
+            setOnClickListener {
+                islandPill.visibility = View.GONE
+                closeBrowserToDm()
+            }
+        }
+
+        islandAvatar = TextView(activity).apply {
+            text = "M"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.DEFAULT_BOLD
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#5E8BFF"))
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(26), dp(26))
+        }
+
+        val textCol = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), 0, 0, 0)
+        }
+        islandSender = TextView(activity).apply {
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        islandMessage = TextView(activity).apply {
+            setTextColor(Color.parseColor("#D0D4DC"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+
+        textCol.addView(islandSender)
+        textCol.addView(islandMessage)
+        islandPill.addView(islandAvatar)
+        islandPill.addView(textCol)
     }
 
     private fun getTopSafePadding(): Int {
         val resId = activity.resources.getIdentifier("status_bar_height", "dimen", "android")
         val statusBarH = if (resId > 0) activity.resources.getDimensionPixelSize(resId) else dp(28)
-        return statusBarH + dp(8)
+        return statusBarH + dp(6)
     }
 
     private fun makeIconButton(drawable: android.graphics.drawable.Drawable, onClick: () -> Unit): ImageView {
         return ImageView(activity).apply {
             setImageDrawable(drawable)
             scaleType = ImageView.ScaleType.CENTER_INSIDE
-            setPadding(dp(8), dp(8), dp(8), dp(8))
-            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38))
+            setPadding(dp(7), dp(7), dp(7), dp(7))
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
             setOnClickListener { onClick() }
         }
     }
@@ -377,19 +676,112 @@ class BrowserOverlayController(
 
         homeContent = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(24), dp(20), dp(32))
+            setPadding(dp(18), dp(16), dp(18), dp(32))
+        }
+
+        // Chrome-like Search Bar with AI Search & Incognito
+        homeSearchCard = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(6), dp(8), dp(6))
+            elevation = dpf(4f)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52))
+        }
+
+        homeSearchIcon = SearchDrawable(density, theme.subtext)
+        val searchIconView = ImageView(activity).apply {
+            setImageDrawable(homeSearchIcon)
+            layoutParams = LinearLayout.LayoutParams(dp(20), dp(20))
+        }
+
+        homeSearchInput = EditText(activity).apply {
+            hint = "Search Google or type URL"
+            setSingleLine(true)
+            background = null
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setPadding(dp(10), dp(6), dp(6), dp(6))
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnEditorActionListener { _, actionId, event ->
+                val isGo = actionId == EditorInfo.IME_ACTION_SEARCH ||
+                    actionId == EditorInfo.IME_ACTION_GO ||
+                    (event?.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
+                if (isGo) {
+                    val q = text.toString()
+                    setText("")
+                    navigateToInput(q)
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+
+        aiSparkleIcon = AiSparkleDrawable(density, theme.accent)
+        aiSearchLabel = TextView(activity).apply {
+            text = "AI"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(4), 0, dp(2), 0)
+        }
+        val aiIconView = ImageView(activity).apply {
+            setImageDrawable(aiSparkleIcon)
+            layoutParams = LinearLayout.LayoutParams(dp(15), dp(15))
+        }
+        aiSearchBtn = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(6) }
+            addView(aiIconView)
+            addView(aiSearchLabel)
+            setOnClickListener {
+                val query = homeSearchInput.text.toString().trim()
+                if (query.isNotEmpty()) {
+                    homeSearchInput.setText("")
+                    loadUrlInActiveTab("https://www.google.com/search?udm=50&q=${URLEncoder.encode(query, "UTF-8")}")
+                } else {
+                    promptAiSearch()
+                }
+            }
+        }
+
+        incognitoIcon = IncognitoDrawable(density, theme.subtext)
+        incognitoBtn = ImageView(activity).apply {
+            setImageDrawable(incognitoIcon)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setPadding(dp(7), dp(7), dp(7), dp(7))
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
+            setOnClickListener { toggleIncognitoMode() }
+        }
+
+        homeSearchCard.addView(searchIconView)
+        homeSearchCard.addView(homeSearchInput)
+        homeSearchCard.addView(aiSearchBtn)
+        homeSearchCard.addView(incognitoBtn)
+
+        incognitoBanner = TextView(activity).apply {
+            text = "Incognito Mode Active — History & cache will not be saved"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setPadding(dp(12), dp(8), dp(12), 0)
+            visibility = View.GONE
         }
 
         homeHeaderTitle = TextView(activity).apply {
             text = "Bookmarks"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
             typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, dp(20), 0, 0)
         }
 
         homeHeaderSub = TextView(activity).apply {
             text = "Pinned destinations"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setPadding(0, dp(2), 0, dp(18))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(0, dp(2), 0, dp(14))
         }
 
         bookmarksGrid = GridLayout(activity).apply {
@@ -400,16 +792,77 @@ class BrowserOverlayController(
             )
         }
 
+        homeContent.addView(homeSearchCard)
+        homeContent.addView(incognitoBanner)
         homeContent.addView(homeHeaderTitle)
         homeContent.addView(homeHeaderSub)
         homeContent.addView(bookmarksGrid)
         homeScrollView.addView(homeContent)
     }
 
+    private fun promptAiSearch() {
+        val input = EditText(activity).apply {
+            hint = "Ask AI anything..."
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+        }
+        AlertDialog.Builder(activity)
+            .setTitle("AI Search")
+            .setView(input)
+            .setPositiveButton("Ask") { _, _ ->
+                val q = input.text.toString().trim()
+                if (q.isNotEmpty()) {
+                    loadUrlInActiveTab("https://www.google.com/search?udm=50&q=${URLEncoder.encode(q, "UTF-8")}")
+                }
+            }
+            .setNeutralButton("Open Gemini") { _, _ ->
+                loadUrlInActiveTab("https://gemini.google.com/")
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun toggleIncognitoMode() {
+        isIncognitoMode = !isIncognitoMode
+        val tab = currentTab()
+        if (isIncognitoMode) {
+            createNewTab(switchTo = true, openHome = true, incognito = true)
+            Toast.makeText(activity, "Incognito tab opened", Toast.LENGTH_SHORT).show()
+        } else {
+            // Clear incognito tabs when exiting incognito mode
+            val iter = tabs.iterator()
+            while (iter.hasNext()) {
+                val t = iter.next()
+                if (t.isIncognito && tabs.size > 1) {
+                    clearWebViewIncognitoData(t.webView)
+                    stageContainer.removeView(t.webView)
+                    t.webView.destroy()
+                    iter.remove()
+                }
+            }
+            if (tab?.isIncognito == true) {
+                tab.isIncognito = false
+                clearWebViewIncognitoData(tab.webView)
+            }
+            activeTabIndex = activeTabIndex.coerceIn(0, tabs.lastIndex)
+            switchToTab(activeTabIndex)
+            Toast.makeText(activity, "Incognito mode off", Toast.LENGTH_SHORT).show()
+        }
+        applyTheme()
+    }
+
+    private fun clearWebViewIncognitoData(wv: WebView) {
+        try {
+            wv.clearHistory()
+            wv.clearCache(true)
+            wv.clearFormData()
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun renderBookmarksGrid() {
         bookmarksGrid.removeAllViews()
         val screenWidth = activity.resources.displayMetrics.widthPixels
-        val cellWidth = ((screenWidth - dp(40)) / 4).coerceAtLeast(dp(68))
+        val cellWidth = ((screenWidth - dp(36)) / 4).coerceAtLeast(dp(64))
 
         bookmarks.forEachIndexed { index, item ->
             val card = buildSquircleCard(
@@ -505,7 +958,7 @@ class BrowserOverlayController(
         return card
     }
 
-    private fun createNewTab(switchTo: Boolean, openHome: Boolean): BrowserTab {
+    private fun createNewTab(switchTo: Boolean, openHome: Boolean, incognito: Boolean = isIncognitoMode): BrowserTab {
         val wv = WebView(activity).apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -514,7 +967,7 @@ class BrowserOverlayController(
             visibility = View.GONE
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
-            settings.databaseEnabled = true
+            settings.databaseEnabled = !incognito
             settings.useWideViewPort = true
             settings.loadWithOverviewMode = true
             settings.setSupportZoom(true)
@@ -522,13 +975,19 @@ class BrowserOverlayController(
             settings.displayZoomControls = false
             settings.mediaPlaybackRequiresUserGesture = false
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-            CookieManager.getInstance().setAcceptCookie(true)
-            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+            if (incognito) {
+                settings.cacheMode = WebSettings.LOAD_NO_CACHE
+                @Suppress("DEPRECATION")
+                settings.saveFormData = false
+            }
+            CookieManager.getInstance().setAcceptCookie(!incognito)
+            CookieManager.getInstance().setAcceptThirdPartyCookies(this, !incognito)
         }
 
         val tab = BrowserTab(
             id = nextTabId++,
             showingHome = openHome,
+            isIncognito = incognito,
             webView = wv
         )
 
@@ -544,6 +1003,7 @@ class BrowserOverlayController(
                     tab.title = view.title?.takeIf { it.isNotBlank() } ?: url
                     if (currentTab()?.id == tab.id && !tab.showingHome) {
                         urlInput.setText(url)
+                        pipTitleView.text = tab.title
                     }
                 }
                 if (currentTab()?.id == tab.id) {
@@ -566,6 +1026,9 @@ class BrowserOverlayController(
             override fun onReceivedTitle(view: WebView?, title: String?) {
                 if (!title.isNullOrBlank()) {
                     tab.title = title
+                    if (currentTab()?.id == tab.id) {
+                        pipTitleView.text = title
+                    }
                 }
             }
         }
@@ -582,6 +1045,7 @@ class BrowserOverlayController(
         if (index !in tabs.indices) return
         activeTabIndex = index
         val active = tabs[index]
+        isIncognitoMode = active.isIncognito
         tabs.forEachIndexed { i, t ->
             t.webView.visibility = if (i == index && !t.showingHome) View.VISIBLE else View.GONE
         }
@@ -590,9 +1054,12 @@ class BrowserOverlayController(
         if (active.showingHome) {
             urlInput.setText("")
             urlInput.clearFocus()
+            pipTitleView.text = "Bookmarks"
         } else {
             urlInput.setText(active.url)
+            pipTitleView.text = active.title
         }
+        applyTheme()
     }
 
     private fun switchToHome() {
@@ -603,6 +1070,7 @@ class BrowserOverlayController(
         progressBar.visibility = View.GONE
         urlInput.setText("")
         urlInput.clearFocus()
+        pipTitleView.text = "Bookmarks"
         hideKeyboard()
     }
 
@@ -644,8 +1112,44 @@ class BrowserOverlayController(
         }
     }
 
+    private fun setPipMode(enable: Boolean) {
+        isPipMode = enable
+        if (enable) {
+            if (isFullscreen) setFullscreen(false)
+            pipTopBar.visibility = View.VISIBLE
+            pipResizeHandle.visibility = View.VISIBLE
+            capsuleWrapper.visibility = View.GONE
+            islandPill.visibility = View.GONE
+
+            rootContainer.isClickable = false
+            rootContainer.isFocusable = false
+            val lp = FrameLayout.LayoutParams(dp(230), dp(340))
+            rootContainer.layoutParams = lp
+            val sw = contentRoot.width.coerceAtLeast(dp(360))
+            val sh = contentRoot.height.coerceAtLeast(dp(640))
+            rootContainer.x = (sw - dp(246)).toFloat().coerceAtLeast(0f)
+            rootContainer.y = (sh - dp(410)).toFloat().coerceAtLeast(0f)
+            applyTheme()
+        } else {
+            pipTopBar.visibility = View.GONE
+            pipResizeHandle.visibility = View.GONE
+            capsuleWrapper.visibility = View.VISIBLE
+
+            rootContainer.isClickable = true
+            rootContainer.isFocusable = true
+            rootContainer.x = 0f
+            rootContainer.y = 0f
+            rootContainer.layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            applyTheme()
+        }
+    }
+
     private fun setFullscreen(enable: Boolean) {
         isFullscreen = enable
+        if (isPipMode) return
         capsuleWrapper.visibility = if (enable) View.GONE else View.VISIBLE
         exitFullscreenPill.visibility = if (enable) View.VISIBLE else View.GONE
 
@@ -688,7 +1192,27 @@ class BrowserOverlayController(
 
     private fun applyTheme() {
         val t = theme
-        rootContainer.setBackgroundColor(t.bg)
+        val incogAccent = Color.parseColor("#9C7BFF")
+        val activeBorder = if (isIncognitoMode) incogAccent else t.border
+
+        if (isPipMode) {
+            rootContainer.background = GradientDrawable().apply {
+                cornerRadius = dpf(18f)
+                setColor(t.bg)
+                setStroke(dp(1), activeBorder)
+            }
+            rootContainer.clipToOutline = true
+        } else {
+            rootContainer.setBackgroundColor(t.bg)
+            rootContainer.clipToOutline = false
+        }
+
+        pipTopBar.setBackgroundColor(t.surface)
+        pipTitleView.setTextColor(t.text)
+        pipExpandIcon.strokeColor = t.text
+        pipCloseIcon.strokeColor = t.text
+        pipResizeIcon.strokeColor = t.subtext
+
         homeScrollView.setBackgroundColor(t.bg)
         homeHeaderTitle.setTextColor(t.text)
         homeHeaderSub.setTextColor(t.subtext)
@@ -696,8 +1220,28 @@ class BrowserOverlayController(
         capsuleBar.background = GradientDrawable().apply {
             cornerRadius = dpf(28f)
             setColor(t.surface)
-            setStroke(dp(1), t.border)
+            setStroke(dp(1), activeBorder)
         }
+
+        homeSearchCard.background = GradientDrawable().apply {
+            cornerRadius = dpf(28f)
+            setColor(t.surface)
+            setStroke(dp(1), activeBorder)
+        }
+        homeSearchIcon.strokeColor = t.subtext
+        homeSearchInput.setTextColor(t.text)
+        homeSearchInput.setHintTextColor(t.subtext)
+
+        aiSparkleIcon.strokeColor = t.accent
+        aiSearchLabel.setTextColor(t.accent)
+        aiSearchBtn.background = GradientDrawable().apply {
+            cornerRadius = dpf(16f)
+            setColor(Color.argb(30, Color.red(t.accent), Color.green(t.accent), Color.blue(t.accent)))
+        }
+
+        incognitoIcon.strokeColor = if (isIncognitoMode) incogAccent else t.subtext
+        incognitoBanner.setTextColor(incogAccent)
+        incognitoBanner.visibility = if (isIncognitoMode) View.VISIBLE else View.GONE
 
         urlInput.setTextColor(t.text)
         urlInput.setHintTextColor(t.subtext)
@@ -705,6 +1249,7 @@ class BrowserOverlayController(
         backIcon.strokeColor = t.text
         homeIcon.strokeColor = t.text
         expandIcon.strokeColor = t.text
+        toDmIcon.strokeColor = t.text
         moreIcon.dotColor = t.text
 
         renderBookmarksGrid()
@@ -713,11 +1258,15 @@ class BrowserOverlayController(
     private fun showMenuDialog() {
         val tab = currentTab()
         val desktopLabel = if (tab?.desktopMode == true) "Desktop Site: On" else "Desktop Site: Off"
+        val pipLabel = if (isPipMode) "Exit PiP Mode" else "PiP Mode (Mini Window)"
+        val incogLabel = if (isIncognitoMode) "Exit Incognito" else "New Incognito Tab"
 
         val items = arrayOf(
+            pipLabel,
             "Orientation: ${orientationLabel()}",
             "Theme: ${theme.name}",
             "New Tab",
+            incogLabel,
             "Switch Tab (${tabs.size})",
             "Close Current Tab",
             "Pin Current Page to Home",
@@ -729,23 +1278,25 @@ class BrowserOverlayController(
             .setTitle("Browser Controls")
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> showOrientationPicker()
-                    1 -> {
+                    0 -> setPipMode(!isPipMode)
+                    1 -> showOrientationPicker()
+                    2 -> {
                         themeIndex = (themeIndex + 1) % BrowserThemes.ALL.size
                         prefs.edit().putInt(KEY_THEME_INDEX, themeIndex).apply()
                         applyTheme()
                         Toast.makeText(activity, "Theme: ${theme.name}", Toast.LENGTH_SHORT).show()
                     }
-                    2 -> createNewTab(switchTo = true, openHome = true)
-                    3 -> showTabSwitcher()
-                    4 -> closeCurrentTab()
-                    5 -> promptPinBookmark(prefillUrl = tab?.url?.takeIf { it.isNotBlank() } ?: "")
-                    6 -> {
+                    3 -> createNewTab(switchTo = true, openHome = true, incognito = false)
+                    4 -> toggleIncognitoMode()
+                    5 -> showTabSwitcher()
+                    6 -> closeCurrentTab()
+                    7 -> promptPinBookmark(prefillUrl = tab?.url?.takeIf { it.isNotBlank() } ?: "")
+                    8 -> {
                         if (tab != null && !tab.showingHome) {
                             tab.webView.reload()
                         }
                     }
-                    7 -> {
+                    9 -> {
                         if (tab != null) {
                             tab.desktopMode = !tab.desktopMode
                             tab.webView.settings.userAgentString = if (tab.desktopMode) DESKTOP_UA else null
@@ -778,14 +1329,15 @@ class BrowserOverlayController(
     private fun showTabSwitcher() {
         val labels = tabs.mapIndexed { idx, t ->
             val prefix = if (idx == activeTabIndex) "• " else ""
+            val tag = if (t.isIncognito) "[Incognito] " else ""
             val name = if (t.showingHome) "Bookmarks" else t.title
-            "$prefix${idx + 1}. $name"
+            "$prefix$tag${idx + 1}. $name"
         }.toTypedArray()
 
         AlertDialog.Builder(activity)
             .setTitle("Open Tabs (${tabs.size})")
             .setItems(labels) { _, which -> switchToTab(which) }
-            .setPositiveButton("New Tab") { _, _ -> createNewTab(switchTo = true, openHome = true) }
+            .setPositiveButton("New Tab") { _, _ -> createNewTab(switchTo = true, openHome = true, incognito = false) }
             .setNegativeButton("Close", null)
             .show()
     }
@@ -796,6 +1348,9 @@ class BrowserOverlayController(
             return
         }
         val removed = tabs.removeAt(activeTabIndex)
+        if (removed.isIncognito) {
+            clearWebViewIncognitoData(removed.webView)
+        }
         try {
             removed.webView.stopLoading()
             stageContainer.removeView(removed.webView)

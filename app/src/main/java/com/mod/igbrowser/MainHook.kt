@@ -2,6 +2,8 @@ package com.mod.igbrowser
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.Notification
+import android.app.NotificationManager
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
@@ -30,9 +32,9 @@ class MainHook : IXposedHookLoadPackage {
         private const val EXTRA_FRAGMENT_NAME = "fragment_name"
 
         private const val HANDLE_STRIP_TAG = "ig_browser_left_edge_strip"
-        private const val EDGE_ZONE_RATIO = 0.14f
-        private const val TRIGGER_DRAG_RATIO = 0.18f
-        private const val TRIGGER_FLING_VELOCITY = 800f
+        private const val EDGE_ZONE_RATIO = 0.20f
+        private const val TRIGGER_DRAG_RATIO = 0.14f
+        private const val TRIGGER_FLING_VELOCITY = 600f
     }
 
     private class EdgeSlideState(val activity: Activity) {
@@ -55,6 +57,7 @@ class MainHook : IXposedHookLoadPackage {
         if (lpparam.processName != TARGET_PACKAGE) return
 
         hookDmActivities()
+        hookNotificationsForDynamicIsland()
     }
 
     private fun isDmActivity(activity: Activity): Boolean {
@@ -68,6 +71,67 @@ class MainHook : IXposedHookLoadPackage {
             }
         } catch (_: Throwable) {
             false
+        }
+    }
+
+    private fun hookNotificationsForDynamicIsland() {
+        try {
+            XposedBridge.hookAllMethods(
+                NotificationManager::class.java,
+                "notify",
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val activeController = browserControllers.values.firstOrNull {
+                            it.isVisible() && !it.isInPip()
+                        } ?: return
+
+                        val nm = param.thisObject as? NotificationManager
+                        val notification = param.args?.firstOrNull { it is Notification } as? Notification ?: return
+
+                        val channelId = notification.channelId ?: ""
+                        val lowerChannel = channelId.lowercase()
+                        if (lowerChannel.contains("reel") ||
+                            lowerChannel.contains("video") ||
+                            lowerChannel.contains("live") ||
+                            lowerChannel.contains("comment") ||
+                            lowerChannel.contains("like") ||
+                            lowerChannel.contains("follow") ||
+                            lowerChannel.contains("marketing") ||
+                            lowerChannel.contains("muted") ||
+                            lowerChannel.contains("silent")
+                        ) {
+                            return
+                        }
+
+                        if (nm != null && channelId.isNotEmpty()) {
+                            try {
+                                val channel = nm.getNotificationChannel(channelId)
+                                if (channel != null && channel.importance <= NotificationManager.IMPORTANCE_MIN) {
+                                    return
+                                }
+                            } catch (_: Throwable) {
+                            }
+                        }
+
+                        val extras = notification.extras ?: return
+                        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+                        val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+                        if (title.isEmpty() || text.isEmpty()) return
+
+                        val lowerText = text.lowercase()
+                        if (lowerText.contains("sent a reel") ||
+                            lowerText.contains("shared a reel") ||
+                            lowerText.contains("reel")
+                        ) {
+                            return
+                        }
+
+                        activeController.showDynamicIslandNotification(title, text)
+                    }
+                }
+            )
+        } catch (t: Throwable) {
+            XposedBridge.log("[IG-Browser] Failed hooking NotificationManager.notify: ${t.message}")
         }
     }
 
@@ -122,7 +186,7 @@ class MainHook : IXposedHookLoadPackage {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         val activity = param.thisObject as? Activity ?: return
                         val controller = browserControllers[activity] ?: return
-                        if (!controller.isVisible()) return
+                        if (!controller.isVisible() || controller.isInPip()) return
                         val event = param.args[0] as? KeyEvent ?: return
                         if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
                             if (controller.handleBackPressed()) {
@@ -182,7 +246,9 @@ class MainHook : IXposedHookLoadPackage {
             override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
                 super.onLayout(changed, left, top, right, bottom)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && width > 0 && height > 0) {
-                    systemGestureExclusionRects = listOf(Rect(0, 0, width, height))
+                    val maxH = dp(200).coerceAtMost(height)
+                    val topY = ((height - maxH) / 2).coerceAtLeast(0)
+                    systemGestureExclusionRects = listOf(Rect(0, topY, width, topY + maxH))
                 }
             }
         }.apply {
@@ -194,11 +260,11 @@ class MainHook : IXposedHookLoadPackage {
         val pill = View(state.activity).apply {
             background = GradientDrawable().apply {
                 cornerRadius = 4f * density
-                setColor(Color.parseColor("#80FFFFFF"))
+                setColor(Color.parseColor("#88FFFFFF"))
                 setStroke(dp(1), Color.parseColor("#33000000"))
             }
         }
-        val pillLp = FrameLayout.LayoutParams(dp(4), dp(48), Gravity.START or Gravity.CENTER_VERTICAL).apply {
+        val pillLp = FrameLayout.LayoutParams(dp(4), dp(64), Gravity.START or Gravity.CENTER_VERTICAL).apply {
             leftMargin = dp(3)
         }
         strip.addView(pill, pillLp)
@@ -209,7 +275,7 @@ class MainHook : IXposedHookLoadPackage {
             true
         }
 
-        val stripLp = FrameLayout.LayoutParams(dp(28), dp(180), Gravity.START or Gravity.CENTER_VERTICAL)
+        val stripLp = FrameLayout.LayoutParams(dp(32), dp(280), Gravity.START or Gravity.CENTER_VERTICAL)
 
         decor.post {
             if (decor.findViewWithTag<View>(HANDLE_STRIP_TAG) == null &&
@@ -221,7 +287,7 @@ class MainHook : IXposedHookLoadPackage {
                     val cy = decor.height / 2
                     val halfH = dp(100)
                     decor.systemGestureExclusionRects = listOf(
-                        Rect(0, (cy - halfH).coerceAtLeast(0), dp(48), (cy + halfH).coerceAtMost(decor.height))
+                        Rect(0, (cy - halfH).coerceAtLeast(0), dp(52), (cy + halfH).coerceAtMost(decor.height))
                     )
                 }
             }
@@ -348,7 +414,7 @@ class MainHook : IXposedHookLoadPackage {
             v.animate()
                 .alpha(0f)
                 .translationX(-w)
-                .setDuration(150)
+                .setDuration(100)
                 .withEndAction { v.visibility = View.GONE }
                 .start()
         }
