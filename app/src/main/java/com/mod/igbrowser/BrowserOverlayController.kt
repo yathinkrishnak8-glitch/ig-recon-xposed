@@ -9,6 +9,7 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.os.Bundle
 import android.text.InputType
 import android.text.TextUtils
 import android.util.TypedValue
@@ -26,11 +27,13 @@ import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
+import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.GridLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -40,8 +43,12 @@ import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 data class BookmarkItem(val title: String, val url: String)
+data class HistoryItem(val title: String, val url: String, val timestamp: Long)
 
 private data class BrowserTab(
     val id: Int,
@@ -50,6 +57,9 @@ private data class BrowserTab(
     var showingHome: Boolean = true,
     var desktopMode: Boolean = false,
     var isIncognito: Boolean = false,
+    var savedState: Bundle? = null,
+    var isSuspended: Boolean = false,
+    var lastActiveAt: Long = System.currentTimeMillis(),
     val webView: WebView
 )
 
@@ -64,6 +74,11 @@ class BrowserOverlayController(
         private const val KEY_THEME_INDEX = "theme_index"
         private const val KEY_BOOKMARKS = "bookmarks_json"
         private const val KEY_ORIENTATION = "orientation_mode"
+        private const val KEY_HISTORY = "history_json"
+        private const val KEY_HISTORY_ENABLED = "history_enabled"
+        private const val KEY_COOKIES_ENABLED = "cookies_enabled"
+        private const val MAX_HISTORY_ITEMS = 100
+        private const val MAX_LIVE_BACKGROUND_TABS = 3
         private const val DESKTOP_UA =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     }
@@ -71,6 +86,7 @@ class BrowserOverlayController(
     private val density = activity.resources.displayMetrics.density
     private val prefs = activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val fastInterp = DecelerateInterpolator(1.6f)
+    private val timeFormat = SimpleDateFormat("HH:mm", Locale.US)
 
     private var themeIndex = prefs.getInt(KEY_THEME_INDEX, 0).coerceIn(0, BrowserThemes.ALL.lastIndex)
     private val theme: BrowserTheme get() = BrowserThemes.ALL[themeIndex]
@@ -81,11 +97,14 @@ class BrowserOverlayController(
     private var isPipMode = false
     private var isOverlayVisible = false
     private var isIncognitoMode = false
+    private var historyEnabled = prefs.getBoolean(KEY_HISTORY_ENABLED, true)
+    private var cookiesEnabled = prefs.getBoolean(KEY_COOKIES_ENABLED, true)
     private var nextTabId = 1
 
     private val tabs = mutableListOf<BrowserTab>()
     private var activeTabIndex = 0
     private val bookmarks = mutableListOf<BookmarkItem>()
+    private val history = mutableListOf<HistoryItem>()
 
     // Views
     private lateinit var rootContainer: FrameLayout
@@ -101,18 +120,19 @@ class BrowserOverlayController(
     private lateinit var progressBar: ProgressBar
     private lateinit var stageContainer: FrameLayout
 
-    // Homepage (Chrome-like Search + AI + Incognito + Bookmarks)
+    // Homepage (AI Search + Incognito + Recent Chips + Bookmarks)
     private lateinit var homeScrollView: ScrollView
     private lateinit var homeContent: LinearLayout
-    private lateinit var homeSearchCard: LinearLayout
-    private lateinit var homeSearchIcon: SearchDrawable
-    private lateinit var homeSearchInput: EditText
-    private lateinit var aiSearchBtn: LinearLayout
+    private lateinit var homeAiCard: LinearLayout
     private lateinit var aiSparkleIcon: AiSparkleDrawable
-    private lateinit var aiSearchLabel: TextView
+    private lateinit var homeAiInput: EditText
+    private lateinit var aiGoBtn: TextView
     private lateinit var incognitoBtn: ImageView
     private lateinit var incognitoIcon: IncognitoDrawable
     private lateinit var incognitoBanner: TextView
+    private lateinit var recentHeader: TextView
+    private lateinit var recentScroll: HorizontalScrollView
+    private lateinit var recentRow: LinearLayout
     private lateinit var homeHeaderTitle: TextView
     private lateinit var homeHeaderSub: TextView
     private lateinit var bookmarksGrid: GridLayout
@@ -139,6 +159,7 @@ class BrowserOverlayController(
 
     fun mount() {
         loadBookmarks()
+        loadHistory()
         buildUi()
         createNewTab(switchTo = true, openHome = true, incognito = false)
         applyTheme()
@@ -146,7 +167,6 @@ class BrowserOverlayController(
     }
 
     fun isVisible(): Boolean = isOverlayVisible
-
     fun isInPip(): Boolean = isPipMode
 
     fun show() {
@@ -183,12 +203,10 @@ class BrowserOverlayController(
         if (!isOverlayVisible) return
         isOverlayVisible = false
         hideKeyboard()
-        if (isFullscreen) {
-            setFullscreen(false)
-        }
+        if (isFullscreen) setFullscreen(false)
         activity.requestedOrientation = savedActivityOrientation
+        flushCookies()
 
-        // Keep background media/audio/JS alive: use INVISIBLE instead of GONE so WebView doesn't suspend!
         if (isPipMode) {
             rootContainer.visibility = View.INVISIBLE
             rootContainer.isClickable = false
@@ -213,9 +231,7 @@ class BrowserOverlayController(
 
     fun handleBackPressed(): Boolean {
         if (!isOverlayVisible) return false
-        if (isPipMode) {
-            return false // In PiP mode, let system Back work on DM!
-        }
+        if (isPipMode) return false
         if (isFullscreen) {
             setFullscreen(false)
             return true
@@ -273,6 +289,7 @@ class BrowserOverlayController(
     }
 
     fun destroy() {
+        flushCookies()
         islandHideRunnable?.let { islandPill.removeCallbacks(it) }
         tabs.forEach { tab ->
             try {
@@ -288,6 +305,47 @@ class BrowserOverlayController(
     private fun dp(v: Int): Int = (v * density).toInt()
     private fun dpf(v: Float): Float = v * density
     private fun currentTab(): BrowserTab? = tabs.getOrNull(activeTabIndex)
+
+    private fun flushCookies() {
+        try {
+            if (cookiesEnabled) {
+                CookieManager.getInstance().flush()
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun trimBackgroundTabMemory() {
+        val backgroundTabs = tabs.filterIndexed { i, t ->
+            i != activeTabIndex && !t.showingHome && !t.isSuspended
+        }
+        if (backgroundTabs.size <= MAX_LIVE_BACKGROUND_TABS) return
+        val toSuspend = backgroundTabs.sortedBy { it.lastActiveAt }
+            .take(backgroundTabs.size - MAX_LIVE_BACKGROUND_TABS)
+        toSuspend.forEach { tab ->
+            try {
+                val bundle = Bundle()
+                tab.webView.saveState(bundle)
+                tab.savedState = bundle
+                tab.isSuspended = true
+                tab.webView.onPause()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun ensureTabResumed(tab: BrowserTab) {
+        tab.lastActiveAt = System.currentTimeMillis()
+        if (tab.isSuspended) {
+            tab.isSuspended = false
+            try {
+                tab.webView.onResume()
+                tab.savedState?.let { tab.webView.restoreState(it) }
+                tab.savedState = null
+            } catch (_: Throwable) {
+            }
+        }
+    }
 
     private fun buildUi() {
         rootContainer = FrameLayout(activity).apply {
@@ -316,11 +374,9 @@ class BrowserOverlayController(
             )
         }
 
-        // PiP Top Drag Bar (visible only in PiP mode)
         buildPipTopBar()
         mainColumn.addView(pipTopBar)
 
-        // Top capsule address bar wrapper
         capsuleWrapper = FrameLayout(activity).apply {
             setPadding(dp(10), getTopSafePadding(), dp(10), dp(8))
         }
@@ -338,13 +394,18 @@ class BrowserOverlayController(
         toDmIcon = ChevronRightDrawable(density, theme.text)
         moreIcon = MoreDotsDrawable(density, theme.text)
 
-        // 1. Back in Page (<)
+        // 1. Back in Page (<), long-press shows tab back/forward history
         val btnBack = makeIconButton(backIcon) {
             val tab = currentTab()
             if (tab != null && !tab.showingHome && tab.webView.canGoBack()) {
                 tab.webView.goBack()
             } else if (tab != null && !tab.showingHome) {
                 switchToHome()
+            }
+        }.apply {
+            setOnLongClickListener {
+                showTabBackForwardDialog()
+                true
             }
         }
 
@@ -378,19 +439,13 @@ class BrowserOverlayController(
         val urlParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
 
         // 4. Fullscreen Game Expand
-        val btnExpand = makeIconButton(expandIcon) {
-            setFullscreen(true)
-        }
+        val btnExpand = makeIconButton(expandIcon) { setFullscreen(true) }
 
-        // 5. Return to DM (>) between Fullscreen and 3-Dots (keeps media/progress alive!)
-        val btnToDm = makeIconButton(toDmIcon) {
-            closeBrowserToDm()
-        }
+        // 5. Return to DM (>) between Fullscreen and 3-Dots
+        val btnToDm = makeIconButton(toDmIcon) { closeBrowserToDm() }
 
         // 6. 3-Dots Menu
-        val btnMore = makeIconButton(moreIcon) {
-            showMenuDialog()
-        }
+        val btnMore = makeIconButton(moreIcon) { showMenuDialog() }
 
         capsuleBar.addView(btnBack)
         capsuleBar.addView(btnHome)
@@ -422,15 +477,12 @@ class BrowserOverlayController(
         mainColumn.addView(stageContainer)
         rootContainer.addView(mainColumn)
 
-        // Fullscreen Exit Pill
         buildFullscreenExitPill()
         rootContainer.addView(exitFullscreenPill)
 
-        // PiP Resize/Stretch Corner Handle
         buildPipResizeHandle()
         rootContainer.addView(pipResizeHandle)
 
-        // Dynamic Island DM Notification Pill
         buildDynamicIslandPill()
         rootContainer.addView(islandPill)
 
@@ -479,7 +531,6 @@ class BrowserOverlayController(
         pipTopBar.addView(expandBtn)
         pipTopBar.addView(closeBtn)
 
-        // Dragging pipTopBar moves rootContainer freely over DM
         var downRawX = 0f
         var downRawY = 0f
         var startX = 0f
@@ -679,38 +730,37 @@ class BrowserOverlayController(
             setPadding(dp(18), dp(16), dp(18), dp(32))
         }
 
-        // Chrome-like Search Bar with AI Search & Incognito
-        homeSearchCard = LinearLayout(activity).apply {
+        // Dedicated AI Search Bar (all queries open in Google AI Search tab: udm=50)
+        homeAiCard = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(12), dp(6), dp(8), dp(6))
             elevation = dpf(4f)
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(54))
         }
 
-        homeSearchIcon = SearchDrawable(density, theme.subtext)
-        val searchIconView = ImageView(activity).apply {
-            setImageDrawable(homeSearchIcon)
+        aiSparkleIcon = AiSparkleDrawable(density, theme.accent)
+        val aiLeadingIcon = ImageView(activity).apply {
+            setImageDrawable(aiSparkleIcon)
             layoutParams = LinearLayout.LayoutParams(dp(20), dp(20))
         }
 
-        homeSearchInput = EditText(activity).apply {
-            hint = "Search Google or type URL"
+        homeAiInput = EditText(activity).apply {
+            hint = "Ask Google AI..."
             setSingleLine(true)
             background = null
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setPadding(dp(10), dp(6), dp(6), dp(6))
             imeOptions = EditorInfo.IME_ACTION_SEARCH
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             setOnEditorActionListener { _, actionId, event ->
                 val isGo = actionId == EditorInfo.IME_ACTION_SEARCH ||
                     actionId == EditorInfo.IME_ACTION_GO ||
                     (event?.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
                 if (isGo) {
-                    val q = text.toString()
+                    launchGoogleAiSearch(text.toString())
                     setText("")
-                    navigateToInput(q)
                     true
                 } else {
                     false
@@ -718,34 +768,22 @@ class BrowserOverlayController(
             }
         }
 
-        aiSparkleIcon = AiSparkleDrawable(density, theme.accent)
-        aiSearchLabel = TextView(activity).apply {
+        aiGoBtn = TextView(activity).apply {
             text = "AI"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(4), 0, dp(2), 0)
-        }
-        val aiIconView = ImageView(activity).apply {
-            setImageDrawable(aiSparkleIcon)
-            layoutParams = LinearLayout.LayoutParams(dp(15), dp(15))
-        }
-        aiSearchBtn = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8), dp(6), dp(8), dp(6))
+            setPadding(dp(10), dp(6), dp(10), dp(6))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { marginEnd = dp(6) }
-            addView(aiIconView)
-            addView(aiSearchLabel)
             setOnClickListener {
-                val query = homeSearchInput.text.toString().trim()
-                if (query.isNotEmpty()) {
-                    homeSearchInput.setText("")
-                    loadUrlInActiveTab("https://www.google.com/search?udm=50&q=${URLEncoder.encode(query, "UTF-8")}")
+                val q = homeAiInput.text.toString().trim()
+                if (q.isNotEmpty()) {
+                    homeAiInput.setText("")
+                    launchGoogleAiSearch(q)
                 } else {
-                    promptAiSearch()
+                    loadUrlInActiveTab("https://www.google.com/search?udm=50")
                 }
             }
         }
@@ -759,23 +797,40 @@ class BrowserOverlayController(
             setOnClickListener { toggleIncognitoMode() }
         }
 
-        homeSearchCard.addView(searchIconView)
-        homeSearchCard.addView(homeSearchInput)
-        homeSearchCard.addView(aiSearchBtn)
-        homeSearchCard.addView(incognitoBtn)
+        homeAiCard.addView(aiLeadingIcon)
+        homeAiCard.addView(homeAiInput)
+        homeAiCard.addView(aiGoBtn)
+        homeAiCard.addView(incognitoBtn)
 
         incognitoBanner = TextView(activity).apply {
-            text = "Incognito Mode Active — History & cache will not be saved"
+            text = "Incognito Mode Active — History, cookies & cache disabled"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setPadding(dp(12), dp(8), dp(12), 0)
             visibility = View.GONE
+        }
+
+        // Recent History Quick-Chips
+        recentHeader = TextView(activity).apply {
+            text = "Recent"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, dp(16), 0, dp(6))
+            visibility = View.GONE
+        }
+        recentRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        recentScroll = HorizontalScrollView(activity).apply {
+            isHorizontalScrollBarEnabled = false
+            visibility = View.GONE
+            addView(recentRow)
         }
 
         homeHeaderTitle = TextView(activity).apply {
             text = "Bookmarks"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, dp(20), 0, 0)
+            setPadding(0, dp(18), 0, 0)
         }
 
         homeHeaderSub = TextView(activity).apply {
@@ -792,33 +847,57 @@ class BrowserOverlayController(
             )
         }
 
-        homeContent.addView(homeSearchCard)
+        homeContent.addView(homeAiCard)
         homeContent.addView(incognitoBanner)
+        homeContent.addView(recentHeader)
+        homeContent.addView(recentScroll)
         homeContent.addView(homeHeaderTitle)
         homeContent.addView(homeHeaderSub)
         homeContent.addView(bookmarksGrid)
         homeScrollView.addView(homeContent)
     }
 
-    private fun promptAiSearch() {
-        val input = EditText(activity).apply {
-            hint = "Ask AI anything..."
-            setPadding(dp(16), dp(12), dp(16), dp(12))
+    private fun launchGoogleAiSearch(rawQuery: String) {
+        val q = rawQuery.trim()
+        hideKeyboard()
+        homeAiInput.clearFocus()
+        if (q.isEmpty()) return
+        val aiUrl = "https://www.google.com/search?udm=50&q=${URLEncoder.encode(q, "UTF-8")}"
+        loadUrlInActiveTab(aiUrl)
+    }
+
+    private fun renderRecentChips() {
+        recentRow.removeAllViews()
+        if (!historyEnabled || history.isEmpty() || isIncognitoMode) {
+            recentHeader.visibility = View.GONE
+            recentScroll.visibility = View.GONE
+            return
         }
-        AlertDialog.Builder(activity)
-            .setTitle("AI Search")
-            .setView(input)
-            .setPositiveButton("Ask") { _, _ ->
-                val q = input.text.toString().trim()
-                if (q.isNotEmpty()) {
-                    loadUrlInActiveTab("https://www.google.com/search?udm=50&q=${URLEncoder.encode(q, "UTF-8")}")
+        recentHeader.visibility = View.VISIBLE
+        recentScroll.visibility = View.VISIBLE
+
+        history.take(5).forEach { item ->
+            val chip = TextView(activity).apply {
+                text = item.title
+                setTextColor(theme.text)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                maxWidth = dp(140)
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                background = GradientDrawable().apply {
+                    cornerRadius = dpf(16f)
+                    setColor(theme.surface)
+                    setStroke(dp(1), theme.border)
                 }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = dp(8) }
+                setOnClickListener { loadUrlInActiveTab(item.url) }
             }
-            .setNeutralButton("Open Gemini") { _, _ ->
-                loadUrlInActiveTab("https://gemini.google.com/")
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+            recentRow.addView(chip)
+        }
     }
 
     private fun toggleIncognitoMode() {
@@ -828,7 +907,6 @@ class BrowserOverlayController(
             createNewTab(switchTo = true, openHome = true, incognito = true)
             Toast.makeText(activity, "Incognito tab opened", Toast.LENGTH_SHORT).show()
         } else {
-            // Clear incognito tabs when exiting incognito mode
             val iter = tabs.iterator()
             while (iter.hasNext()) {
                 val t = iter.next()
@@ -958,6 +1036,12 @@ class BrowserOverlayController(
         return card
     }
 
+    private fun applyCookiePolicy(wv: WebView, incognito: Boolean) {
+        val allowCookies = cookiesEnabled && !incognito
+        CookieManager.getInstance().setAcceptCookie(allowCookies)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(wv, allowCookies)
+    }
+
     private fun createNewTab(switchTo: Boolean, openHome: Boolean, incognito: Boolean = isIncognitoMode): BrowserTab {
         val wv = WebView(activity).apply {
             layoutParams = FrameLayout.LayoutParams(
@@ -979,9 +1063,10 @@ class BrowserOverlayController(
                 settings.cacheMode = WebSettings.LOAD_NO_CACHE
                 @Suppress("DEPRECATION")
                 settings.saveFormData = false
+            } else {
+                settings.cacheMode = WebSettings.LOAD_DEFAULT
             }
-            CookieManager.getInstance().setAcceptCookie(!incognito)
-            CookieManager.getInstance().setAcceptThirdPartyCookies(this, !incognito)
+            applyCookiePolicy(this, incognito)
         }
 
         val tab = BrowserTab(
@@ -1004,6 +1089,10 @@ class BrowserOverlayController(
                     if (currentTab()?.id == tab.id && !tab.showingHome) {
                         urlInput.setText(url)
                         pipTitleView.text = tab.title
+                    }
+                    if (!tab.isIncognito) {
+                        flushCookies()
+                        recordHistory(tab.title, url)
                     }
                 }
                 if (currentTab()?.id == tab.id) {
@@ -1038,6 +1127,7 @@ class BrowserOverlayController(
         if (switchTo) {
             switchToTab(tabs.lastIndex)
         }
+        trimBackgroundTabMemory()
         return tab
     }
 
@@ -1045,6 +1135,7 @@ class BrowserOverlayController(
         if (index !in tabs.indices) return
         activeTabIndex = index
         val active = tabs[index]
+        ensureTabResumed(active)
         isIncognitoMode = active.isIncognito
         tabs.forEachIndexed { i, t ->
             t.webView.visibility = if (i == index && !t.showingHome) View.VISIBLE else View.GONE
@@ -1060,6 +1151,7 @@ class BrowserOverlayController(
             pipTitleView.text = active.title
         }
         applyTheme()
+        trimBackgroundTabMemory()
     }
 
     private fun switchToHome() {
@@ -1071,6 +1163,7 @@ class BrowserOverlayController(
         urlInput.setText("")
         urlInput.clearFocus()
         pipTitleView.text = "Bookmarks"
+        renderRecentChips()
         hideKeyboard()
     }
 
@@ -1084,13 +1177,14 @@ class BrowserOverlayController(
             trimmed.startsWith("http://", ignoreCase = true) ||
                 trimmed.startsWith("https://", ignoreCase = true) -> trimmed
             !trimmed.contains(' ') && trimmed.contains('.') -> "https://$trimmed"
-            else -> "https://www.google.com/search?q=${URLEncoder.encode(trimmed, "UTF-8")}"
+            else -> "https://www.google.com/search?udm=50&q=${URLEncoder.encode(trimmed, "UTF-8")}"
         }
         loadUrlInActiveTab(targetUrl)
     }
 
     private fun loadUrlInActiveTab(url: String) {
         val tab = currentTab() ?: createNewTab(switchTo = true, openHome = false)
+        ensureTabResumed(tab)
         tab.showingHome = false
         tab.url = url
         homeScrollView.visibility = View.GONE
@@ -1123,8 +1217,7 @@ class BrowserOverlayController(
 
             rootContainer.isClickable = false
             rootContainer.isFocusable = false
-            val lp = FrameLayout.LayoutParams(dp(230), dp(340))
-            rootContainer.layoutParams = lp
+            rootContainer.layoutParams = FrameLayout.LayoutParams(dp(230), dp(340))
             val sw = contentRoot.width.coerceAtLeast(dp(360))
             val sh = contentRoot.height.coerceAtLeast(dp(640))
             rootContainer.x = (sw - dp(246)).toFloat().coerceAtLeast(0f)
@@ -1214,6 +1307,7 @@ class BrowserOverlayController(
         pipResizeIcon.strokeColor = t.subtext
 
         homeScrollView.setBackgroundColor(t.bg)
+        recentHeader.setTextColor(t.subtext)
         homeHeaderTitle.setTextColor(t.text)
         homeHeaderSub.setTextColor(t.subtext)
 
@@ -1223,19 +1317,17 @@ class BrowserOverlayController(
             setStroke(dp(1), activeBorder)
         }
 
-        homeSearchCard.background = GradientDrawable().apply {
+        homeAiCard.background = GradientDrawable().apply {
             cornerRadius = dpf(28f)
             setColor(t.surface)
             setStroke(dp(1), activeBorder)
         }
-        homeSearchIcon.strokeColor = t.subtext
-        homeSearchInput.setTextColor(t.text)
-        homeSearchInput.setHintTextColor(t.subtext)
-
         aiSparkleIcon.strokeColor = t.accent
-        aiSearchLabel.setTextColor(t.accent)
-        aiSearchBtn.background = GradientDrawable().apply {
-            cornerRadius = dpf(16f)
+        homeAiInput.setTextColor(t.text)
+        homeAiInput.setHintTextColor(t.subtext)
+        aiGoBtn.setTextColor(t.accent)
+        aiGoBtn.background = GradientDrawable().apply {
+            cornerRadius = dpf(14f)
             setColor(Color.argb(30, Color.red(t.accent), Color.green(t.accent), Color.blue(t.accent)))
         }
 
@@ -1252,7 +1344,33 @@ class BrowserOverlayController(
         toDmIcon.strokeColor = t.text
         moreIcon.dotColor = t.text
 
+        renderRecentChips()
         renderBookmarksGrid()
+    }
+
+    private fun showTabBackForwardDialog() {
+        val tab = currentTab() ?: return
+        if (tab.showingHome) return
+        val list = tab.webView.copyBackForwardList()
+        if (list.size == 0) return
+
+        val items = (list.size - 1 downTo 0).map { i ->
+            val item = list.getItemAtIndex(i)
+            val marker = if (i == list.currentIndex) "• " else ""
+            "$marker${item.title?.takeIf { it.isNotBlank() } ?: item.url}"
+        }.toTypedArray()
+
+        AlertDialog.Builder(activity)
+            .setTitle("Tab History")
+            .setItems(items) { _, which ->
+                val targetIndex = (list.size - 1) - which
+                val steps = targetIndex - list.currentIndex
+                if (steps != 0 && tab.webView.canGoBackOrForward(steps)) {
+                    tab.webView.goBackOrForward(steps)
+                }
+            }
+            .setNegativeButton("Close", null)
+            .show()
     }
 
     private fun showMenuDialog() {
@@ -1260,9 +1378,12 @@ class BrowserOverlayController(
         val desktopLabel = if (tab?.desktopMode == true) "Desktop Site: On" else "Desktop Site: Off"
         val pipLabel = if (isPipMode) "Exit PiP Mode" else "PiP Mode (Mini Window)"
         val incogLabel = if (isIncognitoMode) "Exit Incognito" else "New Incognito Tab"
+        val histLabel = "History (${if (historyEnabled) "${history.size}" else "Off"})"
 
         val items = arrayOf(
             pipLabel,
+            histLabel,
+            "Cookies & Site Data",
             "Orientation: ${orientationLabel()}",
             "Theme: ${theme.name}",
             "New Tab",
@@ -1279,24 +1400,22 @@ class BrowserOverlayController(
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> setPipMode(!isPipMode)
-                    1 -> showOrientationPicker()
-                    2 -> {
+                    1 -> showHistoryManagerDialog()
+                    2 -> showSiteDataDialog()
+                    3 -> showOrientationPicker()
+                    4 -> {
                         themeIndex = (themeIndex + 1) % BrowserThemes.ALL.size
                         prefs.edit().putInt(KEY_THEME_INDEX, themeIndex).apply()
                         applyTheme()
                         Toast.makeText(activity, "Theme: ${theme.name}", Toast.LENGTH_SHORT).show()
                     }
-                    3 -> createNewTab(switchTo = true, openHome = true, incognito = false)
-                    4 -> toggleIncognitoMode()
-                    5 -> showTabSwitcher()
-                    6 -> closeCurrentTab()
-                    7 -> promptPinBookmark(prefillUrl = tab?.url?.takeIf { it.isNotBlank() } ?: "")
-                    8 -> {
-                        if (tab != null && !tab.showingHome) {
-                            tab.webView.reload()
-                        }
-                    }
-                    9 -> {
+                    5 -> createNewTab(switchTo = true, openHome = true, incognito = false)
+                    6 -> toggleIncognitoMode()
+                    7 -> showTabSwitcher()
+                    8 -> closeCurrentTab()
+                    9 -> promptPinBookmark(prefillUrl = tab?.url?.takeIf { it.isNotBlank() } ?: "")
+                    10 -> if (tab != null && !tab.showingHome) tab.webView.reload()
+                    11 -> {
                         if (tab != null) {
                             tab.desktopMode = !tab.desktopMode
                             tab.webView.settings.userAgentString = if (tab.desktopMode) DESKTOP_UA else null
@@ -1310,6 +1429,94 @@ class BrowserOverlayController(
                     }
                 }
             }
+            .show()
+    }
+
+    private fun showHistoryManagerDialog() {
+        val toggleLabel = if (historyEnabled) "Turn History Off" else "Turn History On"
+        val labels = if (history.isEmpty()) {
+            arrayOf("(No browsing history)")
+        } else {
+            history.map { h ->
+                val t = timeFormat.format(Date(h.timestamp))
+                "$t • ${h.title}"
+            }.toTypedArray()
+        }
+
+        AlertDialog.Builder(activity)
+            .setTitle("History (${if (historyEnabled) "Recording On" else "Paused"})")
+            .setItems(labels) { _, which ->
+                if (history.isNotEmpty() && which in history.indices) {
+                    loadUrlInActiveTab(history[which].url)
+                }
+            }
+            .setPositiveButton(toggleLabel) { _, _ ->
+                historyEnabled = !historyEnabled
+                prefs.edit().putBoolean(KEY_HISTORY_ENABLED, historyEnabled).apply()
+                renderRecentChips()
+                Toast.makeText(
+                    activity,
+                    if (historyEnabled) "History recording enabled" else "History recording paused",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            .setNeutralButton("Clear All") { _, _ ->
+                history.clear()
+                saveHistory()
+                renderRecentChips()
+                Toast.makeText(activity, "History cleared", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun showSiteDataDialog() {
+        val options = arrayOf(
+            "Cookies: ${if (cookiesEnabled) "Enabled" else "Disabled"} (Tap to toggle)",
+            "Clear All Cookies & Site Data",
+            "Free Background Tab Memory"
+        )
+        AlertDialog.Builder(activity)
+            .setTitle("Cookies, Site Data & Memory")
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> {
+                        cookiesEnabled = !cookiesEnabled
+                        prefs.edit().putBoolean(KEY_COOKIES_ENABLED, cookiesEnabled).apply()
+                        tabs.forEach { applyCookiePolicy(it.webView, it.isIncognito) }
+                        Toast.makeText(
+                            activity,
+                            if (cookiesEnabled) "Cookies enabled" else "Cookies disabled",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    1 -> {
+                        try {
+                            CookieManager.getInstance().removeAllCookies(null)
+                            CookieManager.getInstance().flush()
+                            WebStorage.getInstance().deleteAllData()
+                            tabs.forEach { it.webView.clearCache(true) }
+                            Toast.makeText(activity, "Cookies & site data cleared", Toast.LENGTH_SHORT).show()
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    2 -> {
+                        var freed = 0
+                        tabs.forEachIndexed { idx, t ->
+                            if (idx != activeTabIndex && !t.showingHome && !t.isSuspended) {
+                                val b = Bundle()
+                                t.webView.saveState(b)
+                                t.savedState = b
+                                t.isSuspended = true
+                                t.webView.onPause()
+                                freed++
+                            }
+                        }
+                        Toast.makeText(activity, "Suspended $freed background tab(s)", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            .setNegativeButton("Close", null)
             .show()
     }
 
@@ -1329,7 +1536,10 @@ class BrowserOverlayController(
     private fun showTabSwitcher() {
         val labels = tabs.mapIndexed { idx, t ->
             val prefix = if (idx == activeTabIndex) "• " else ""
-            val tag = if (t.isIncognito) "[Incognito] " else ""
+            val tag = buildString {
+                if (t.isIncognito) append("[Incognito] ")
+                if (t.isSuspended) append("[Saved] ")
+            }
             val name = if (t.showingHome) "Bookmarks" else t.title
             "$prefix$tag${idx + 1}. $name"
         }.toTypedArray()
@@ -1412,6 +1622,47 @@ class BrowserOverlayController(
             }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    private fun recordHistory(title: String, url: String) {
+        if (!historyEnabled) return
+        if (history.firstOrNull()?.url == url) return
+        history.add(0, HistoryItem(title.ifBlank { url }, url, System.currentTimeMillis()))
+        while (history.size > MAX_HISTORY_ITEMS) {
+            history.removeAt(history.lastIndex)
+        }
+        saveHistory()
+    }
+
+    private fun loadHistory() {
+        history.clear()
+        val raw = prefs.getString(KEY_HISTORY, null) ?: return
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                history.add(
+                    HistoryItem(
+                        obj.getString("title"),
+                        obj.getString("url"),
+                        obj.optLong("ts", System.currentTimeMillis())
+                    )
+                )
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun saveHistory() {
+        val arr = JSONArray()
+        history.forEach { h ->
+            arr.put(JSONObject().apply {
+                put("title", h.title)
+                put("url", h.url)
+                put("ts", h.timestamp)
+            })
+        }
+        prefs.edit().putString(KEY_HISTORY, arr.toString()).apply()
     }
 
     private fun loadBookmarks() {
