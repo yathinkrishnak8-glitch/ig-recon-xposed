@@ -97,6 +97,7 @@ class BrowserOverlayController(
     private var isPipMode = false
     private var isOverlayVisible = false
     private var isIncognitoMode = false
+    private var forceDarkWeb = false
     private var historyEnabled = prefs.getBoolean(KEY_HISTORY_ENABLED, true)
     private var cookiesEnabled = prefs.getBoolean(KEY_COOKIES_ENABLED, true)
     private var nextTabId = 1
@@ -168,6 +169,21 @@ class BrowserOverlayController(
 
     fun isVisible(): Boolean = isOverlayVisible
     fun isInPip(): Boolean = isPipMode
+
+    fun openUrl(url: String, asPip: Boolean = false) {
+        if (!isOverlayVisible) show()
+        loadUrlInActiveTab(url)
+        if (asPip) setPipMode(true)
+    }
+
+    fun switchToPlayingTab() {
+        val playingId = MediaSessionHelper.activeTabId
+        val idx = tabs.indexOfFirst { it.id == playingId }
+        if (idx >= 0) {
+            switchToTab(idx)
+        }
+        show()
+    }
 
     fun show() {
         if (isOverlayVisible) {
@@ -317,7 +333,7 @@ class BrowserOverlayController(
 
     private fun trimBackgroundTabMemory() {
         val backgroundTabs = tabs.filterIndexed { i, t ->
-            i != activeTabIndex && !t.showingHome && !t.isSuspended
+            i != activeTabIndex && !t.showingHome && !t.isSuspended && t.id != MediaSessionHelper.activeTabId
         }
         if (backgroundTabs.size <= MAX_LIVE_BACKGROUND_TABS) return
         val toSuspend = backgroundTabs.sortedBy { it.lastActiveAt }
@@ -386,6 +402,27 @@ class BrowserOverlayController(
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(4), dp(3), dp(4), dp(3))
             elevation = dpf(6f)
+        }
+
+        // Swipe down on capsule bar -> PiP Mini Window
+        var capDownY = 0f
+        capsuleWrapper.setOnTouchListener { _, ev ->
+            if (isPipMode) return@setOnTouchListener false
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    capDownY = ev.rawY
+                    false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (ev.rawY - capDownY > dp(36)) {
+                        setPipMode(true)
+                        true
+                    } else {
+                        false
+                    }
+                }
+                else -> false
+            }
         }
 
         backIcon = ChevronLeftDrawable(density, theme.text)
@@ -1069,8 +1106,11 @@ class BrowserOverlayController(
             applyCookiePolicy(this, incognito)
         }
 
+        val tabId = nextTabId++
+        MediaSessionHelper.attachBridge(activity, wv, tabId)
+
         val tab = BrowserTab(
-            id = nextTabId++,
+            id = tabId,
             showingHome = openHome,
             isIncognito = incognito,
             webView = wv
@@ -1089,6 +1129,10 @@ class BrowserOverlayController(
                     if (currentTab()?.id == tab.id && !tab.showingHome) {
                         urlInput.setText(url)
                         pipTitleView.text = tab.title
+                    }
+                    view.evaluateJavascript(MediaSessionHelper.MEDIA_OBSERVER_JS, null)
+                    if (forceDarkWeb) {
+                        applyDarkWebCss(view, true)
                     }
                     if (!tab.isIncognito) {
                         flushCookies()
@@ -1379,6 +1423,7 @@ class BrowserOverlayController(
         val pipLabel = if (isPipMode) "Exit PiP Mode" else "PiP Mode (Mini Window)"
         val incogLabel = if (isIncognitoMode) "Exit Incognito" else "New Incognito Tab"
         val histLabel = "History (${if (historyEnabled) "${history.size}" else "Off"})"
+        val darkWebLabel = if (forceDarkWeb) "Force Dark Web: On" else "Force Dark Web: Off"
 
         val items = arrayOf(
             pipLabel,
@@ -1392,7 +1437,8 @@ class BrowserOverlayController(
             "Close Current Tab",
             "Pin Current Page to Home",
             "Reload Page",
-            desktopLabel
+            desktopLabel,
+            darkWebLabel
         )
 
         AlertDialog.Builder(activity)
@@ -1426,6 +1472,15 @@ class BrowserOverlayController(
                                 Toast.LENGTH_SHORT
                             ).show()
                         }
+                    }
+                    12 -> {
+                        forceDarkWeb = !forceDarkWeb
+                        tabs.forEach { if (!it.showingHome) applyDarkWebCss(it.webView, forceDarkWeb) }
+                        Toast.makeText(
+                            activity,
+                            if (forceDarkWeb) "Dark Web enabled" else "Dark Web disabled",
+                            Toast.LENGTH_SHORT
+                        ).show()
                     }
                 }
             }
@@ -1537,6 +1592,7 @@ class BrowserOverlayController(
         val labels = tabs.mapIndexed { idx, t ->
             val prefix = if (idx == activeTabIndex) "• " else ""
             val tag = buildString {
+                if (t.id == MediaSessionHelper.activeTabId && MediaSessionHelper.hasMedia) append("[Playing] ")
                 if (t.isIncognito) append("[Incognito] ")
                 if (t.isSuspended) append("[Saved] ")
             }
@@ -1550,6 +1606,15 @@ class BrowserOverlayController(
             .setPositiveButton("New Tab") { _, _ -> createNewTab(switchTo = true, openHome = true, incognito = false) }
             .setNegativeButton("Close", null)
             .show()
+    }
+
+    private fun applyDarkWebCss(wv: WebView, enable: Boolean) {
+        val js = if (enable) {
+            "(function(){var s=document.getElementById('__ig_dark');if(!s){s=document.createElement('style');s.id='__ig_dark';s.innerHTML='html{filter:invert(0.92) hue-rotate(180deg)!important;background:#111!important;}img,video,picture,canvas{filter:invert(1) hue-rotate(180deg)!important;}';document.head.appendChild(s);}})();"
+        } else {
+            "(function(){var s=document.getElementById('__ig_dark');if(s)s.remove();})();"
+        }
+        wv.evaluateJavascript(js, null)
     }
 
     private fun closeCurrentTab() {

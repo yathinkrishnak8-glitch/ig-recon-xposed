@@ -320,3 +320,54 @@ class ResizeGripDrawable(density: Float, color: Int) : BaseStrokeDrawable(densit
         canvas.drawLine(b.left + w * 0.58f, b.top + h * 0.82f, b.left + w * 0.82f, b.top + h * 0.58f, paint)
     }
 }
+
+class PlayDrawable(color: Int) : Drawable() {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        this.color = color
+    }
+    private val path = Path()
+
+    var fillColor: Int
+        get() = paint.color
+        set(value) {
+            paint.color = value
+            invalidateSelf()
+        }
+
+    override fun draw(canvas: Canvas) {
+        val b = bounds
+        val w = b.width().toFloat()
+        val h = b.height().toFloat()
+        path.reset()
+        path.moveTo(b.left + w * 0.30f, b.top + h * 0.22f)
+        path.lineTo(b.left + w * 0.78f, b.top + h * 0.50f)
+        path.lineTo(b.left + w * 0.30f, b.top + h * 0.78f)
+        path.close()
+        canvas.drawPath(path, paint)
+    }
+
+    override fun setAlpha(alpha: Int) {
+        paint.alpha = alpha
+    }
+
+    override fun setColorFilter(colorFilter: ColorFilter?) {
+        paint.colorFilter = colorFilter
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+}
+
+class PauseDrawable(private val density: Float, color: Int) : BaseStrokeDrawable(density, color) {
+    override fun draw(canvas: Canvas) {
+        val b = bounds
+        val w = b.width().toFloat()
+        val h = b.height().toFloat()
+        val oldWidth = paint.strokeWidth
+        paint.strokeWidth = 2.4f * density
+        canvas.drawLine(b.left + w * 0.36f, b.top + h * 0.26f, b.left + w * 0.36f, b.top + h * 0.74f, paint)
+        canvas.drawLine(b.left + w * 0.64f, b.top + h * 0.26f, b.left + w * 0.64f, b.top + h * 0.74f, paint)
+        paint.strokeWidth = oldWidth
+    }
+}
