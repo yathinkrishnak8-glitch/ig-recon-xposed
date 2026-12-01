@@ -35,35 +35,67 @@ object MediaSessionHelper {
         (function() {
             if (window.__igBrowserMediaHooked) return;
             window.__igBrowserMediaHooked = true;
+            window.__igLastMediaEl = null;
+
             function findActiveMedia() {
+                if (window.__igLastMediaEl && !window.__igLastMediaEl.paused && !window.__igLastMediaEl.ended) {
+                    return window.__igLastMediaEl;
+                }
                 var els = document.querySelectorAll('video, audio');
                 for (var i = 0; i < els.length; i++) {
                     if (!els[i].paused && !els[i].ended) return els[i];
                 }
-                return els.length > 0 ? els[0] : null;
+                return window.__igLastMediaEl || (els.length > 0 ? els[0] : null);
             }
-            function report() {
+
+            function reportFrom(el) {
                 try {
-                    var el = findActiveMedia();
-                    if (!el) return;
+                    if (!el) el = findActiveMedia();
                     var ms = navigator.mediaSession && navigator.mediaSession.metadata;
                     var title = (ms && ms.title) ? ms.title : (document.title || location.hostname || 'Playing Media');
                     var artist = (ms && ms.artist) ? ms.artist : (location.hostname || 'IG Browser');
-                    var dur = (el.duration && isFinite(el.duration)) ? Math.floor(el.duration * 1000) : 0;
-                    var pos = (el.currentTime && isFinite(el.currentTime)) ? Math.floor(el.currentTime * 1000) : 0;
+                    var playing = el ? (!el.paused && !el.ended) : (navigator.mediaSession && navigator.mediaSession.playbackState === 'playing');
+                    if (!el && !ms) return;
+                    var dur = (el && el.duration && isFinite(el.duration)) ? Math.floor(el.duration * 1000) : 0;
+                    var pos = (el && el.currentTime && isFinite(el.currentTime)) ? Math.floor(el.currentTime * 1000) : 0;
                     if (window.IGBrowserMediaBridge) {
-                        window.IGBrowserMediaBridge.onMediaState(!el.paused && !el.ended, String(title), String(artist), dur, pos);
+                        window.IGBrowserMediaBridge.onMediaState(!!playing, String(title), String(artist), dur, pos);
                     }
                 } catch (e) {}
             }
-            document.addEventListener('play', report, true);
-            document.addEventListener('pause', report, true);
-            document.addEventListener('ended', report, true);
-            document.addEventListener('loadedmetadata', report, true);
+
+            // Hook HTMLMediaElement.prototype.play/pause to catch detached `new Audio()` players too!
+            try {
+                var origPlay = HTMLMediaElement.prototype.play;
+                HTMLMediaElement.prototype.play = function() {
+                    window.__igLastMediaEl = this;
+                    var self = this;
+                    setTimeout(function() { reportFrom(self); }, 150);
+                    return origPlay.apply(this, arguments);
+                };
+                var origPause = HTMLMediaElement.prototype.pause;
+                HTMLMediaElement.prototype.pause = function() {
+                    window.__igLastMediaEl = this;
+                    var self = this;
+                    setTimeout(function() { reportFrom(self); }, 100);
+                    return origPause.apply(this, arguments);
+                };
+            } catch (e) {}
+
+            document.addEventListener('play', function(e) {
+                if (e && e.target) window.__igLastMediaEl = e.target;
+                reportFrom(e && e.target);
+            }, true);
+            document.addEventListener('pause', function(e) { reportFrom(e && e.target); }, true);
+            document.addEventListener('ended', function(e) { reportFrom(e && e.target); }, true);
+            document.addEventListener('loadedmetadata', function(e) { reportFrom(e && e.target); }, true);
+
             setInterval(function() {
                 var el = findActiveMedia();
-                if (el && !el.paused && !el.ended) report();
-            }, 1500);
+                if ((el && !el.paused && !el.ended) || (navigator.mediaSession && navigator.mediaSession.playbackState === 'playing')) {
+                    reportFrom(el);
+                }
+            }, 1200);
         })();
     """
 
@@ -179,7 +211,7 @@ object MediaSessionHelper {
         requestAudioFocus()
         wv.post {
             wv.evaluateJavascript(
-                "(function(){var e=document.querySelector('video,audio');if(e)e.play();})();",
+                "(function(){var e=window.__igLastMediaEl||document.querySelector('video,audio');if(e){e.play();}else{var b=document.querySelector('[aria-label*=\"Play\" i],[title*=\"Play\" i]');if(b)b.click();}})();",
                 null
             )
         }
@@ -192,7 +224,7 @@ object MediaSessionHelper {
         isPlaying = false
         wv.post {
             wv.evaluateJavascript(
-                "(function(){document.querySelectorAll('video,audio').forEach(function(e){e.pause();});})();",
+                "(function(){if(window.__igLastMediaEl)window.__igLastMediaEl.pause();document.querySelectorAll('video,audio').forEach(function(e){e.pause();});})();",
                 null
             )
         }
@@ -204,7 +236,7 @@ object MediaSessionHelper {
         val wv = activeWebViewRef?.get() ?: return
         wv.post {
             wv.evaluateJavascript(
-                "(function(){var e=document.querySelector('video,audio');if(e){e.currentTime=Math.max(0,(e.currentTime||0)+($deltaSec));}})();",
+                "(function(){var e=window.__igLastMediaEl||document.querySelector('video,audio');if(e){e.currentTime=Math.max(0,(e.currentTime||0)+($deltaSec));}})();",
                 null
             )
         }
@@ -215,7 +247,7 @@ object MediaSessionHelper {
         val sec = (posMs / 1000.0).coerceAtLeast(0.0)
         wv.post {
             wv.evaluateJavascript(
-                "(function(){var e=document.querySelector('video,audio');if(e){e.currentTime=$sec;}})();",
+                "(function(){var e=window.__igLastMediaEl||document.querySelector('video,audio');if(e){e.currentTime=$sec;}})();",
                 null
             )
         }
@@ -225,7 +257,7 @@ object MediaSessionHelper {
         val wv = activeWebViewRef?.get()
         wv?.post {
             wv.evaluateJavascript(
-                "(function(){document.querySelectorAll('video,audio').forEach(function(e){e.pause();});})();",
+                "(function(){if(window.__igLastMediaEl)window.__igLastMediaEl.pause();document.querySelectorAll('video,audio').forEach(function(e){e.pause();});})();",
                 null
             )
         }

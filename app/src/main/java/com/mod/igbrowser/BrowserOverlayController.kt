@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
+import android.content.MutableContextWrapper
 import android.content.pm.ActivityInfo
 import android.graphics.Color
 import android.graphics.Typeface
@@ -47,22 +48,6 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-data class BookmarkItem(val title: String, val url: String)
-data class HistoryItem(val title: String, val url: String, val timestamp: Long)
-
-private data class BrowserTab(
-    val id: Int,
-    var title: String = "New Tab",
-    var url: String = "",
-    var showingHome: Boolean = true,
-    var desktopMode: Boolean = false,
-    var isIncognito: Boolean = false,
-    var savedState: Bundle? = null,
-    var isSuspended: Boolean = false,
-    var lastActiveAt: Long = System.currentTimeMillis(),
-    val webView: WebView
-)
-
 @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
 class BrowserOverlayController(
     private val activity: Activity,
@@ -70,21 +55,20 @@ class BrowserOverlayController(
     private val onCloseRequested: (() -> Unit)? = null
 ) {
     companion object {
-        private const val PREFS_NAME = "ig_curvy_browser_prefs"
-        private const val KEY_THEME_INDEX = "theme_index"
-        private const val KEY_BOOKMARKS = "bookmarks_json"
-        private const val KEY_ORIENTATION = "orientation_mode"
-        private const val KEY_HISTORY = "history_json"
-        private const val KEY_HISTORY_ENABLED = "history_enabled"
-        private const val KEY_COOKIES_ENABLED = "cookies_enabled"
-        private const val MAX_HISTORY_ITEMS = 100
+        const val OVERLAY_ROOT_TAG = "ig_curvy_browser_root"
+        private const val PREFS_NAME = BrowserSessionStore.PREFS_NAME
+        private const val KEY_THEME_INDEX = BrowserSessionStore.KEY_THEME_INDEX
+        private const val KEY_ORIENTATION = BrowserSessionStore.KEY_ORIENTATION
+        private const val KEY_HISTORY_ENABLED = BrowserSessionStore.KEY_HISTORY_ENABLED
+        private const val KEY_COOKIES_ENABLED = BrowserSessionStore.KEY_COOKIES_ENABLED
+        private const val MAX_HISTORY_ITEMS = BrowserSessionStore.MAX_HISTORY_ITEMS
         private const val MAX_LIVE_BACKGROUND_TABS = 3
         private const val DESKTOP_UA =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     }
 
     private val density = activity.resources.displayMetrics.density
-    private val prefs = activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val prefs = activity.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val fastInterp = DecelerateInterpolator(1.6f)
     private val timeFormat = SimpleDateFormat("HH:mm", Locale.US)
 
@@ -96,16 +80,21 @@ class BrowserOverlayController(
     private var isFullscreen = false
     private var isPipMode = false
     private var isOverlayVisible = false
-    private var isIncognitoMode = false
-    private var forceDarkWeb = false
     private var historyEnabled = prefs.getBoolean(KEY_HISTORY_ENABLED, true)
     private var cookiesEnabled = prefs.getBoolean(KEY_COOKIES_ENABLED, true)
-    private var nextTabId = 1
 
-    private val tabs = mutableListOf<BrowserTab>()
-    private var activeTabIndex = 0
-    private val bookmarks = mutableListOf<BookmarkItem>()
-    private val history = mutableListOf<HistoryItem>()
+    private val tabs: MutableList<BrowserTab> get() = BrowserSessionStore.tabs
+    private var activeTabIndex: Int
+        get() = BrowserSessionStore.activeTabIndex
+        set(value) { BrowserSessionStore.activeTabIndex = value }
+    private var isIncognitoMode: Boolean
+        get() = BrowserSessionStore.isIncognitoMode
+        set(value) { BrowserSessionStore.isIncognitoMode = value }
+    private var forceDarkWeb: Boolean
+        get() = BrowserSessionStore.forceDarkWeb
+        set(value) { BrowserSessionStore.forceDarkWeb = value }
+    private val bookmarks: MutableList<BookmarkItem> get() = BrowserSessionStore.bookmarks
+    private val history: MutableList<HistoryItem> get() = BrowserSessionStore.history
 
     // Views
     private lateinit var rootContainer: FrameLayout
@@ -158,13 +147,41 @@ class BrowserOverlayController(
     private lateinit var islandMessage: TextView
     private var islandHideRunnable: Runnable? = null
 
-    fun mount() {
-        loadBookmarks()
-        loadHistory()
+    fun mount(startVisible: Boolean = true) {
+        BrowserSessionStore.ensureLoaded(activity)
         buildUi()
-        createNewTab(switchTo = true, openHome = true, incognito = false)
+        if (tabs.isEmpty()) {
+            val saved = BrowserSessionStore.getRestorableTabSpecs(activity)
+            if (saved.isNotEmpty()) {
+                saved.forEachIndexed { idx, (tTitle, tUrl, tHome) ->
+                    val tab = createNewTab(switchTo = idx == 0, openHome = tHome || tUrl.isBlank(), incognito = false)
+                    tab.title = tTitle
+                    tab.url = tUrl
+                    if (!tHome && tUrl.isNotBlank()) {
+                        tab.webView.loadUrl(tUrl)
+                    }
+                }
+            } else {
+                createNewTab(switchTo = true, openHome = true, incognito = false)
+            }
+        } else {
+            tabs.forEach { tab ->
+                tab.mutableContext.baseContext = activity
+                (tab.webView.parent as? ViewGroup)?.removeView(tab.webView)
+                bindWebViewClients(tab)
+                stageContainer.addView(tab.webView)
+            }
+            activeTabIndex = activeTabIndex.coerceIn(0, tabs.lastIndex)
+            switchToTab(activeTabIndex)
+        }
         applyTheme()
-        show()
+        if (startVisible) {
+            show()
+        } else {
+            rootContainer.visibility = View.INVISIBLE
+            rootContainer.isClickable = false
+            rootContainer.isFocusable = false
+        }
     }
 
     fun isVisible(): Boolean = isOverlayVisible
@@ -222,6 +239,7 @@ class BrowserOverlayController(
         if (isFullscreen) setFullscreen(false)
         activity.requestedOrientation = savedActivityOrientation
         flushCookies()
+        BrowserSessionStore.saveTabsSnapshot(activity)
 
         if (isPipMode) {
             rootContainer.visibility = View.INVISIBLE
@@ -306,16 +324,20 @@ class BrowserOverlayController(
 
     fun destroy() {
         flushCookies()
+        BrowserSessionStore.saveTabsSnapshot(activity)
         islandHideRunnable?.let { islandPill.removeCallbacks(it) }
+        // Detach WebViews cleanly WITHOUT destroying them so paused sites/music/logins persist across all DMs!
         tabs.forEach { tab ->
             try {
-                tab.webView.stopLoading()
+                tab.mutableContext.baseContext = activity.applicationContext
                 (tab.webView.parent as? ViewGroup)?.removeView(tab.webView)
-                tab.webView.destroy()
             } catch (_: Throwable) {
             }
         }
-        tabs.clear()
+        try {
+            (rootContainer.parent as? ViewGroup)?.removeView(rootContainer)
+        } catch (_: Throwable) {
+        }
     }
 
     private fun dp(v: Int): Int = (v * density).toInt()
@@ -365,6 +387,7 @@ class BrowserOverlayController(
 
     private fun buildUi() {
         rootContainer = FrameLayout(activity).apply {
+            tag = OVERLAY_ROOT_TAG
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -1080,7 +1103,8 @@ class BrowserOverlayController(
     }
 
     private fun createNewTab(switchTo: Boolean, openHome: Boolean, incognito: Boolean = isIncognitoMode): BrowserTab {
-        val wv = WebView(activity).apply {
+        val mCtx = MutableContextWrapper(activity)
+        val wv = WebView(mCtx).apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -1106,16 +1130,30 @@ class BrowserOverlayController(
             applyCookiePolicy(this, incognito)
         }
 
-        val tabId = nextTabId++
+        val tabId = BrowserSessionStore.nextTabId++
         MediaSessionHelper.attachBridge(activity, wv, tabId)
 
         val tab = BrowserTab(
             id = tabId,
+            mutableContext = mCtx,
+            webView = wv,
             showingHome = openHome,
-            isIncognito = incognito,
-            webView = wv
+            isIncognito = incognito
         )
 
+        bindWebViewClients(tab)
+
+        tabs.add(tab)
+        stageContainer.addView(wv)
+        if (switchTo) {
+            switchToTab(tabs.lastIndex)
+        }
+        trimBackgroundTabMemory()
+        return tab
+    }
+
+    private fun bindWebViewClients(tab: BrowserTab) {
+        val wv = tab.webView
         wv.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val u = request.url?.toString() ?: return false
@@ -1137,6 +1175,7 @@ class BrowserOverlayController(
                     if (!tab.isIncognito) {
                         flushCookies()
                         recordHistory(tab.title, url)
+                        BrowserSessionStore.saveTabsSnapshot(activity)
                     }
                 }
                 if (currentTab()?.id == tab.id) {
@@ -1165,14 +1204,6 @@ class BrowserOverlayController(
                 }
             }
         }
-
-        tabs.add(tab)
-        stageContainer.addView(wv)
-        if (switchTo) {
-            switchToTab(tabs.lastIndex)
-        }
-        trimBackgroundTabMemory()
-        return tab
     }
 
     private fun switchToTab(index: Int) {
@@ -1699,69 +1730,11 @@ class BrowserOverlayController(
         saveHistory()
     }
 
-    private fun loadHistory() {
-        history.clear()
-        val raw = prefs.getString(KEY_HISTORY, null) ?: return
-        try {
-            val arr = JSONArray(raw)
-            for (i in 0 until arr.length()) {
-                val obj = arr.getJSONObject(i)
-                history.add(
-                    HistoryItem(
-                        obj.getString("title"),
-                        obj.getString("url"),
-                        obj.optLong("ts", System.currentTimeMillis())
-                    )
-                )
-            }
-        } catch (_: Throwable) {
-        }
-    }
-
     private fun saveHistory() {
-        val arr = JSONArray()
-        history.forEach { h ->
-            arr.put(JSONObject().apply {
-                put("title", h.title)
-                put("url", h.url)
-                put("ts", h.timestamp)
-            })
-        }
-        prefs.edit().putString(KEY_HISTORY, arr.toString()).apply()
-    }
-
-    private fun loadBookmarks() {
-        bookmarks.clear()
-        val raw = prefs.getString(KEY_BOOKMARKS, null)
-        if (raw == null) {
-            bookmarks.addAll(
-                listOf(
-                    BookmarkItem("Google", "https://www.google.com"),
-                    BookmarkItem("YouTube", "https://m.youtube.com"),
-                    BookmarkItem("GitHub", "https://github.com")
-                )
-            )
-            saveBookmarks()
-            return
-        }
-        try {
-            val arr = JSONArray(raw)
-            for (i in 0 until arr.length()) {
-                val obj = arr.getJSONObject(i)
-                bookmarks.add(BookmarkItem(obj.getString("title"), obj.getString("url")))
-            }
-        } catch (_: Throwable) {
-        }
+        BrowserSessionStore.saveHistory(activity)
     }
 
     private fun saveBookmarks() {
-        val arr = JSONArray()
-        bookmarks.forEach { b ->
-            arr.put(JSONObject().apply {
-                put("title", b.title)
-                put("url", b.url)
-            })
-        }
-        prefs.edit().putString(KEY_BOOKMARKS, arr.toString()).apply()
+        BrowserSessionStore.saveBookmarks(activity)
     }
 }
