@@ -11,7 +11,6 @@ import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
-import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -44,7 +43,6 @@ class MainHook : IXposedHookLoadPackage {
 
         private const val HANDLE_STRIP_TAG = "ig_browser_left_edge_strip"
         private const val GEMINI_PILL_TAG = "ig_browser_gemini_trigger_pill"
-        private const val MINI_PLAYER_TAG = "ig_browser_dm_mini_player"
         private const val GEMINI_MENU_ROW_TAG = "ig_browser_gemini_popup_row"
 
         private const val EDGE_ZONE_RATIO = 0.20f
@@ -62,11 +60,6 @@ class MainHook : IXposedHookLoadPackage {
         var previewDrawer: View? = null
         var handleStrip: FrameLayout? = null
         var geminiPill: LinearLayout? = null
-        var miniPlayerView: LinearLayout? = null
-        var miniPlayerTitle: TextView? = null
-        var miniPlayerSubtitle: TextView? = null
-        var miniPlayerPlayPauseBtn: ImageView? = null
-        var mediaListener: (() -> Unit)? = null
         val touchSlop = ViewConfiguration.get(activity).scaledTouchSlop
     }
 
@@ -320,10 +313,12 @@ class MainHook : IXposedHookLoadPackage {
                             val state = dmActivities.getOrPut(activity) { EdgeSlideState(activity) }
                             installLeftEdgeStrip(state)
                             installGeminiPill(state)
-                            attachMiniPlayerListener(state)
-                            updateDmMiniPlayer(state)
+                            // Keep active/paused tabs & background playback alive across all DM chat switches!
+                            if (BrowserSessionStore.tabs.any { !it.showingHome } || MediaSessionHelper.hasMedia) {
+                                ensureController(activity, startVisible = false)
+                            }
                         } else {
-                            dmActivities.remove(activity)?.let { detachMiniPlayerListener(it) }
+                            dmActivities.remove(activity)
                         }
                     }
                 }
@@ -339,7 +334,6 @@ class MainHook : IXposedHookLoadPackage {
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         val activity = param.thisObject as? Activity ?: return
-                        dmActivities[activity]?.let { detachMiniPlayerListener(it) }
                         if (browserControllers.containsKey(activity)) {
                             BrowserSessionStore.saveTabsSnapshot(activity)
                         }
@@ -429,11 +423,8 @@ class MainHook : IXposedHookLoadPackage {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         val activity = param.thisObject as? Activity ?: return
                         val state = dmActivities.remove(activity)
-                        if (state != null) {
-                            detachMiniPlayerListener(state)
-                            state.velocityTracker?.recycle()
-                            state.velocityTracker = null
-                        }
+                        state?.velocityTracker?.recycle()
+                        state?.velocityTracker = null
                         geminiOverlays.remove(activity)?.destroy()
                         browserControllers.remove(activity)?.destroy()
                     }
@@ -441,208 +432,6 @@ class MainHook : IXposedHookLoadPackage {
             )
         } catch (_: Throwable) {
         }
-    }
-
-    private fun attachMiniPlayerListener(state: EdgeSlideState) {
-        if (state.mediaListener != null) return
-        val listener: () -> Unit = { updateDmMiniPlayer(state) }
-        state.mediaListener = listener
-        MediaSessionHelper.addListener(listener)
-    }
-
-    private fun detachMiniPlayerListener(state: EdgeSlideState) {
-        state.mediaListener?.let {
-            MediaSessionHelper.removeListener(it)
-            state.mediaListener = null
-        }
-    }
-
-    @SuppressLint("ClickableViewAccessibility")
-    private fun updateDmMiniPlayer(state: EdgeSlideState) {
-        val activity = state.activity
-        if (activity.isFinishing || activity.isDestroyed) return
-        val decor = activity.window?.decorView as? FrameLayout ?: return
-
-        val overlayVisible = browserControllers[activity]?.isVisible() == true
-        val shouldShow = MediaSessionHelper.hasMedia && !overlayVisible
-
-        if (!shouldShow) {
-            state.miniPlayerView?.visibility = View.GONE
-            return
-        }
-
-        val density = activity.resources.displayMetrics.density
-        fun dp(v: Int): Int = (v * density).toInt()
-
-        var bar = state.miniPlayerView ?: decor.findViewWithTag<LinearLayout>(MINI_PLAYER_TAG)
-        if (bar == null) {
-            bar = LinearLayout(activity).apply {
-                tag = MINI_PLAYER_TAG
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(12), dp(6), dp(8), dp(6))
-                elevation = 20f * density
-                background = GradientDrawable().apply {
-                    cornerRadius = 22f * density
-                    setColor(Color.parseColor("#EB14161E"))
-                    setStroke(dp(1), Color.parseColor("#555E8BFF"))
-                }
-            }
-
-            // Music badge
-            val badge = FrameLayout(activity).apply {
-                background = GradientDrawable().apply {
-                    cornerRadius = 12f * density
-                    setColor(Color.parseColor("#2E5E8BFF"))
-                }
-                layoutParams = LinearLayout.LayoutParams(dp(30), dp(30)).apply { marginEnd = dp(10) }
-            }
-            val eqDot = View(activity).apply {
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(Color.parseColor("#5E8BFF"))
-                }
-                layoutParams = FrameLayout.LayoutParams(dp(10), dp(10), Gravity.CENTER)
-            }
-            badge.addView(eqDot)
-            bar.addView(badge)
-
-            // Title + Artist stack (tap to reopen playing browser tab)
-            val textCol = LinearLayout(activity).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                setOnClickListener {
-                    val controller = ensureController(activity, startVisible = false) ?: return@setOnClickListener
-                    controller.switchToPlayingTab()
-                    updateDmMiniPlayer(state)
-                }
-            }
-            val titleTv = TextView(activity).apply {
-                setTextColor(Color.WHITE)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                typeface = Typeface.DEFAULT_BOLD
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-            }
-            val subTv = TextView(activity).apply {
-                setTextColor(Color.parseColor("#9BA1A6"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-            }
-            state.miniPlayerTitle = titleTv
-            state.miniPlayerSubtitle = subTv
-            textCol.addView(titleTv)
-            textCol.addView(subTv)
-            bar.addView(textCol)
-
-            // -10s button
-            val rewBtn = TextView(activity).apply {
-                text = "-10"
-                setTextColor(Color.parseColor("#C8CDD6"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-                typeface = Typeface.DEFAULT_BOLD
-                gravity = Gravity.CENTER
-                setPadding(dp(6), dp(6), dp(6), dp(6))
-                setOnClickListener { MediaSessionHelper.seekBy(-10) }
-            }
-            bar.addView(rewBtn)
-
-            // Circular Play/Pause button
-            val ppBtn = ImageView(activity).apply {
-                setPadding(dp(7), dp(7), dp(7), dp(7))
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(Color.parseColor("#5E8BFF"))
-                }
-                setOnClickListener { MediaSessionHelper.togglePlayPause() }
-            }
-            state.miniPlayerPlayPauseBtn = ppBtn
-            bar.addView(ppBtn, LinearLayout.LayoutParams(dp(30), dp(30)).apply {
-                marginStart = dp(4)
-                marginEnd = dp(4)
-            })
-
-            // +10s button
-            val fwdBtn = TextView(activity).apply {
-                text = "+10"
-                setTextColor(Color.parseColor("#C8CDD6"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-                typeface = Typeface.DEFAULT_BOLD
-                gravity = Gravity.CENTER
-                setPadding(dp(6), dp(6), dp(6), dp(6))
-                setOnClickListener { MediaSessionHelper.seekBy(10) }
-            }
-            bar.addView(fwdBtn)
-
-            // Close (×) button
-            val closeBtn = ImageView(activity).apply {
-                setImageDrawable(CloseDrawable(density, Color.parseColor("#9BA1A6")))
-                setPadding(dp(6), dp(6), dp(6), dp(6))
-                setOnClickListener { MediaSessionHelper.stopMedia() }
-            }
-            bar.addView(closeBtn, LinearLayout.LayoutParams(dp(26), dp(26)))
-
-            // Swipe left on mini-player to stop & dismiss
-            var downX = 0f
-            bar.setOnTouchListener { v, ev ->
-                when (ev.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        downX = ev.rawX
-                        false
-                    }
-                    MotionEvent.ACTION_MOVE -> {
-                        val dx = ev.rawX - downX
-                        if (dx < -dp(12)) {
-                            v.translationX = dx
-                            v.alpha = (1f + dx / dp(140)).coerceIn(0.2f, 1f)
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        val dx = ev.rawX - downX
-                        if (dx < -dp(80)) {
-                            MediaSessionHelper.stopMedia()
-                            v.translationX = 0f
-                            v.alpha = 1f
-                            true
-                        } else {
-                            v.animate().translationX(0f).alpha(1f).setDuration(120).start()
-                            false
-                        }
-                    }
-                    else -> false
-                }
-            }
-
-            val resId = activity.resources.getIdentifier("status_bar_height", "dimen", "android")
-            val statusBarH = if (resId > 0) activity.resources.getDimensionPixelSize(resId) else dp(28)
-            val lp = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(46),
-                Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            ).apply {
-                topMargin = statusBarH + dp(52)
-                leftMargin = dp(12)
-                rightMargin = dp(12)
-            }
-            decor.addView(bar, lp)
-            state.miniPlayerView = bar
-        }
-
-        state.miniPlayerView = bar
-        bar.visibility = View.VISIBLE
-        bar.translationX = 0f
-        bar.alpha = 1f
-        state.miniPlayerTitle?.text = MediaSessionHelper.title.ifBlank { "Playing Media" }
-        val statusText = if (MediaSessionHelper.isPlaying) "Playing" else "Paused"
-        val artistText = MediaSessionHelper.artist.ifBlank { "IG Browser" }
-        state.miniPlayerSubtitle?.text = "$artistText • $statusText"
-        state.miniPlayerPlayPauseBtn?.setImageDrawable(
-            if (MediaSessionHelper.isPlaying) PauseDrawable(density, Color.WHITE) else PlayDrawable(Color.WHITE)
-        )
     }
 
     private fun installGeminiPill(state: EdgeSlideState) {
@@ -898,7 +687,6 @@ class MainHook : IXposedHookLoadPackage {
         val contentRoot = activity.findViewById<FrameLayout>(android.R.id.content) ?: return null
         val controller = BrowserOverlayController(activity, contentRoot) {
             browserControllers[activity]?.hide()
-            dmActivities[activity]?.let { updateDmMiniPlayer(it) }
         }
         browserControllers[activity] = controller
         controller.mount(startVisible = startVisible)
@@ -909,7 +697,6 @@ class MainHook : IXposedHookLoadPackage {
         try {
             val controller = ensureController(activity, startVisible = true) ?: return
             controller.show()
-            dmActivities[activity]?.let { updateDmMiniPlayer(it) }
         } catch (t: Throwable) {
             XposedBridge.log("[IG-Browser] Failed opening browser overlay: ${t.message}")
         }
@@ -919,7 +706,6 @@ class MainHook : IXposedHookLoadPackage {
         try {
             val controller = ensureController(activity, startVisible = true) ?: return
             controller.openUrl(url, asPip)
-            dmActivities[activity]?.let { updateDmMiniPlayer(it) }
         } catch (t: Throwable) {
             XposedBridge.log("[IG-Browser] Failed opening URL in overlay: ${t.message}")
         }

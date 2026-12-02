@@ -64,8 +64,11 @@ class GeminiChatOverlay(
     private val fastInterp = DecelerateInterpolator(1.6f)
 
     private var isOpen = false
+    private var importedContext: String? = null
     private lateinit var panelRoot: LinearLayout
     private lateinit var promptInput: EditText
+    private lateinit var contextChipRow: LinearLayout
+    private lateinit var contextStatusChip: TextView
     private lateinit var progressBar: ProgressBar
     private lateinit var aiWebView: WebView
     private lateinit var draftReplyInput: EditText
@@ -257,6 +260,73 @@ class GeminiChatOverlay(
         midBar.addView(promptInput)
         midBar.addView(askBtn)
 
+        // Imported 10-message context bar (hidden until Import Last 10 is tapped)
+        contextChipRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding(0, 0, 0, dp(6))
+        }
+        contextStatusChip = TextView(activity).apply {
+            text = "10 msgs ready ×"
+            setTextColor(Color.parseColor("#9BB8FF"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = GradientDrawable().apply {
+                cornerRadius = dpf(12f)
+                setColor(Color.parseColor("#1E2433"))
+                setStroke(dp(1), Color.parseColor("#445E8BFF"))
+            }
+            setOnClickListener {
+                importedContext = null
+                contextChipRow.visibility = View.GONE
+                promptInput.hint = "Ask AI anything..."
+            }
+        }
+        val suggestReplyChip = TextView(activity).apply {
+            text = "Suggest Reply"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = GradientDrawable().apply {
+                cornerRadius = dpf(12f)
+                setColor(Color.parseColor("#2E7D32"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(6) }
+            setOnClickListener {
+                val ctx = importedContext ?: return@setOnClickListener
+                askGoogleAi("Suggest a natural reply to these chat messages:\n$ctx")
+            }
+        }
+        val askAboutChip = TextView(activity).apply {
+            text = "Ask About These"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = GradientDrawable().apply {
+                cornerRadius = dpf(12f)
+                setColor(Color.parseColor("#394256"))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(6) }
+            setOnClickListener {
+                promptInput.hint = "Ask anything about the 10 messages..."
+                promptInput.requestFocus()
+                val imm = activity.getSystemService(Activity.INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.showSoftInput(promptInput, InputMethodManager.SHOW_IMPLICIT)
+            }
+        }
+        contextChipRow.addView(contextStatusChip)
+        contextChipRow.addView(suggestReplyChip)
+        contextChipRow.addView(askAboutChip)
+
         progressBar = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             visibility = View.GONE
@@ -382,6 +452,7 @@ class GeminiChatOverlay(
 
         panelRoot.addView(header)
         panelRoot.addView(midBar)
+        panelRoot.addView(contextChipRow)
         panelRoot.addView(progressBar)
         panelRoot.addView(aiWebView)
         panelRoot.addView(replyBar)
@@ -394,7 +465,13 @@ class GeminiChatOverlay(
         if (q.isEmpty()) return
         hideKeyboard(promptInput)
         draftReplyInput.setText("")
-        val aiUrl = "https://www.google.com/search?udm=50&q=${URLEncoder.encode(q, "UTF-8")}"
+        val ctx = importedContext
+        val fullQuery = if (!ctx.isNullOrBlank() && !q.contains(ctx)) {
+            "Chat messages: $ctx\n\nQuestion: $q"
+        } else {
+            q
+        }
+        val aiUrl = "https://www.google.com/search?udm=50&q=${URLEncoder.encode(fullQuery, "UTF-8")}"
         aiWebView.loadUrl(aiUrl)
     }
 
@@ -406,9 +483,11 @@ class GeminiChatOverlay(
             Toast.makeText(activity, "No chat messages found on screen", Toast.LENGTH_SHORT).show()
             return
         }
-        val combined = "Suggest a natural reply to these chat messages:\n" + last10.joinToString(" | ")
-        promptInput.setText(combined)
-        askGoogleAi(combined)
+        importedContext = last10.joinToString(" | ")
+        contextStatusChip.text = "${last10.size} msgs imported ×"
+        contextChipRow.visibility = View.VISIBLE
+        promptInput.hint = "Ask anything about the ${last10.size} messages..."
+        promptInput.requestFocus()
     }
 
     private fun collectChatMessages(view: View, out: MutableList<String>) {

@@ -326,16 +326,22 @@ class BrowserOverlayController(
         flushCookies()
         BrowserSessionStore.saveTabsSnapshot(activity)
         islandHideRunnable?.let { islandPill.removeCallbacks(it) }
-        // Detach WebViews cleanly WITHOUT destroying them so paused sites/music/logins persist across all DMs!
+        // Detach WebViews cleanly WITHOUT destroying them ONLY if they still belong to this stageContainer!
         tabs.forEach { tab ->
             try {
-                tab.mutableContext.baseContext = activity.applicationContext
-                (tab.webView.parent as? ViewGroup)?.removeView(tab.webView)
+                if (tab.mutableContext.baseContext === activity) {
+                    tab.mutableContext.baseContext = activity.applicationContext
+                }
+                if (tab.webView.parent === stageContainer) {
+                    stageContainer.removeView(tab.webView)
+                }
             } catch (_: Throwable) {
             }
         }
         try {
-            (rootContainer.parent as? ViewGroup)?.removeView(rootContainer)
+            if (rootContainer.parent === contentRoot) {
+                contentRoot.removeView(rootContainer)
+            }
         } catch (_: Throwable) {
         }
     }
@@ -1650,21 +1656,36 @@ class BrowserOverlayController(
 
     private fun closeCurrentTab() {
         if (tabs.size <= 1) {
+            val sole = currentTab()
+            if (sole != null && sole.id == MediaSessionHelper.activeTabId) {
+                MediaSessionHelper.stopMedia()
+            }
+            sole?.webView?.stopLoading()
+            sole?.webView?.loadUrl("about:blank")
+            sole?.url = ""
+            sole?.title = "New Tab"
             switchToHome()
+            BrowserSessionStore.saveTabsSnapshot(activity)
             return
         }
         val removed = tabs.removeAt(activeTabIndex)
+        if (removed.id == MediaSessionHelper.activeTabId) {
+            MediaSessionHelper.stopMedia()
+        }
         if (removed.isIncognito) {
             clearWebViewIncognitoData(removed.webView)
         }
         try {
             removed.webView.stopLoading()
-            stageContainer.removeView(removed.webView)
+            if (removed.webView.parent === stageContainer) {
+                stageContainer.removeView(removed.webView)
+            }
             removed.webView.destroy()
         } catch (_: Throwable) {
         }
         val nextIndex = activeTabIndex.coerceAtMost(tabs.lastIndex)
         switchToTab(nextIndex)
+        BrowserSessionStore.saveTabsSnapshot(activity)
     }
 
     private fun promptPinBookmark(prefillUrl: String) {
