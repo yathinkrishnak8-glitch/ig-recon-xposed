@@ -166,10 +166,20 @@ class BrowserOverlayController(
             }
         } else {
             tabs.forEach { tab ->
+                val wasPlaying = MediaSessionHelper.isPlaying && tab.id == MediaSessionHelper.activeTabId
                 tab.mutableContext.baseContext = activity
-                (tab.webView.parent as? ViewGroup)?.removeView(tab.webView)
+                if (tab.webView.parent !== stageContainer) {
+                    (tab.webView.parent as? ViewGroup)?.removeView(tab.webView)
+                    stageContainer.addView(tab.webView)
+                }
                 bindWebViewClients(tab)
-                stageContainer.addView(tab.webView)
+                if (wasPlaying) {
+                    tab.webView.postDelayed({
+                        if (MediaSessionHelper.isPlaying && tab.id == MediaSessionHelper.activeTabId) {
+                            MediaSessionHelper.play()
+                        }
+                    }, 120L)
+                }
             }
             activeTabIndex = activeTabIndex.coerceIn(0, tabs.lastIndex)
             switchToTab(activeTabIndex)

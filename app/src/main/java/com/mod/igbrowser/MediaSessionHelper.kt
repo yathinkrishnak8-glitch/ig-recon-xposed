@@ -193,7 +193,6 @@ object MediaSessionHelper {
                     artist = mediaArtist.ifBlank { "IG Browser" }
                     durationMs = durMs
                     positionMs = posMs
-                    if (playing) requestAudioFocus()
                     updateSystemMediaSession()
                     notifyListeners()
                 }
@@ -208,7 +207,6 @@ object MediaSessionHelper {
     fun play() {
         val wv = activeWebViewRef?.get() ?: return
         isPlaying = true
-        requestAudioFocus()
         wv.post {
             wv.evaluateJavascript(
                 "(function(){var e=window.__igLastMediaEl||document.querySelector('video,audio');if(e){e.play();}else{var b=document.querySelector('[aria-label*=\"Play\" i],[title*=\"Play\" i]');if(b)b.click();}})();",
@@ -265,7 +263,6 @@ object MediaSessionHelper {
         isPlaying = false
         activeTabId = -1
         activeWebViewRef = null
-        abandonAudioFocus()
         mediaSession?.isActive = false
         val nm = appContext?.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         nm?.cancel(NOTIFICATION_ID)

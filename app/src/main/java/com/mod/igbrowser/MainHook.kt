@@ -256,7 +256,8 @@ class MainHook : IXposedHookLoadPackage {
 
                         val channelId = notification.channelId ?: ""
                         val lowerChannel = channelId.lowercase()
-                        if (lowerChannel.contains("reel") ||
+                        if (channelId == "ig_browser_media" ||
+                            lowerChannel.contains("reel") ||
                             lowerChannel.contains("video") ||
                             lowerChannel.contains("live") ||
                             lowerChannel.contains("comment") ||
@@ -268,6 +269,12 @@ class MainHook : IXposedHookLoadPackage {
                         ) {
                             return
                         }
+
+                        // Strictly allow only DM / message notifications
+                        val isDmNotification = lowerChannel.contains("direct") ||
+                            lowerChannel.contains("message") ||
+                            notification.category == Notification.CATEGORY_MESSAGE
+                        if (!isDmNotification) return
 
                         if (nm != null && channelId.isNotEmpty()) {
                             try {
@@ -319,6 +326,10 @@ class MainHook : IXposedHookLoadPackage {
                             }
                         } else {
                             dmActivities.remove(activity)
+                            // Keep open tabs/music attached silently even while user is in DM Inbox picking another chat
+                            if (BrowserSessionStore.tabs.any { !it.showingHome } || MediaSessionHelper.hasMedia) {
+                                ensureController(activity, startVisible = false)
+                            }
                         }
                     }
                 }
